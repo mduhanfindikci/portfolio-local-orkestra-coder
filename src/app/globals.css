@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+:root {
+  --paper: oklch(0.975 0.008 85);
+  --linen: oklch(0.946 0.011 84);
+  --ink: oklch(0.205 0.012 60);
+  --ink-muted: oklch(0.455 0.014 60);
+  --rule: oklch(0.865 0.012 80);
+  --accent: oklch(0.515 0.145 34);
+  --status-active: oklch(0.44 0.085 155);
+  --status-proto: oklch(0.48 0.115 68);
+  --status-lab: oklch(0.44 0.095 245);
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-linen: var(--linen);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-rule: var(--rule);
+  --color-accent: var(--accent);
+  --color-status-active: var(--status-active);
+  --color-status-proto: var(--status-proto);
+  --color-status-lab: var(--status-lab);
+  --font-serif: var(--font-newsreader), Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-plex-sans), system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, monospace;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 5rem;
+}
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  caret-color: var(--accent);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: oklch(0.88 0.06 45);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+a {
+  text-underline-offset: 4px;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-serif);
+  text-wrap: balance;
+  color: var(--ink);
+}
+
+p {
+  text-wrap: pretty;
+}
+
+* {
+  scrollbar-color: var(--rule) var(--paper);
+}
+
+/* Vaka detayı: grid-template-rows geçişi */
+.case-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.5s var(--ease-out-expo);
+}
+.case-panel[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+.case-panel > div {
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .case-panel {
+    transition: none;
+  }
+}
