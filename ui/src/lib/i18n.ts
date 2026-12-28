@@ -2,7 +2,7 @@ export type Lang = "en" | "tr";
 
 export const UI_TEXT = {
   en: {
-    appName: "Portfolio Local Manager",
+    appName: "Portfolio Local Orkestra Coder",
     rustBadge: "Rust Native",
     newChat: "New Chat",
     chats: "Conversations",
@@ -108,7 +108,7 @@ export const UI_TEXT = {
     },
   },
   tr: {
-    appName: "Portfolio Local Manager",
+    appName: "Portfolio Local Orkestra Coder",
     rustBadge: "Rust Native",
     newChat: "Yeni Sohbet",
     chats: "Sohbetler",

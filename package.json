@@ -1,8 +1,8 @@
 {
-  "name": "portfolio-local-manager",
+  "name": "portfolio-local-orkestra-coder",
   "version": "2.0.0",
   "private": true,
-  "description": "Native Rust + Tauri v2 Local AI Agent & Vibecoder Studio for macOS",
+  "description": "Portfolio Local Orkestra Coder — Native Rust + Tauri v2 Local AI & Vibecoder Studio for macOS",
   "scripts": {
     "ui:dev": "npm run dev --prefix ui",
     "ui:build": "npm run build --prefix ui",

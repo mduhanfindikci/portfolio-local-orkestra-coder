@@ -2234,7 +2234,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "portfolio-local-manager-app"
+name = "portfolio-local-orkestra-coder"
 version = "2.0.0"
 dependencies = [
  "plm-core",

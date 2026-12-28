@@ -72,7 +72,7 @@ export async function discoverSystem(
     ],
     ollamaModels: ["qwen3.5:9b", "gemma4:12b"],
     ollamaOnline: true,
-    workspacePath: "/Users/duhan/Projeler/01-portfolio",
+    workspacePath: "./workspace",
     cpuCores: 10,
     memoryGb: 24,
     arch: "aarch64",

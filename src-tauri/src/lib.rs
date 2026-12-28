@@ -173,5 +173,5 @@ pub fn run() {
             cmd_save_sessions,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Portfolio Local Manager");
+        .expect("error while running Portfolio Local Orkestra Coder");
 }

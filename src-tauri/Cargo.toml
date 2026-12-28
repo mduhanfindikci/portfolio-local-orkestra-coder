@@ -1,7 +1,7 @@
 [package]
-name = "portfolio-local-manager-app"
+name = "portfolio-local-orkestra-coder"
 version = "2.0.0"
-description = "Portfolio Local Manager — Native Rust Local AI Agent & Vibecoder Studio"
+description = "Portfolio Local Orkestra Coder — Native Rust Local AI Agent & Vibecoder Studio"
 authors = ["Muhammet Duhan Fındıkcı"]
 edition = "2021"
 

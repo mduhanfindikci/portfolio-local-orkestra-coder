@@ -171,7 +171,11 @@ async fn probe_cli(id: &str, name: &str, bin: &str, note: &str, path_env: &str) 
 async fn detect_memory_gb() -> u64 {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output().await {
+        if let Ok(out) = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .await
+        {
             if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
                 return bytes / (1024 * 1024 * 1024);
             }
@@ -183,13 +187,51 @@ async fn detect_memory_gb() -> u64 {
 pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapshot {
     let path_env = enriched_path();
 
-    let ((ollama_online, ollama_models, ollama_runtimes), opencode, claude, gemini, codex, aider, memory_gb) = tokio::join!(
+    let (
+        (ollama_online, ollama_models, ollama_runtimes),
+        opencode,
+        claude,
+        gemini,
+        codex,
+        aider,
+        memory_gb,
+    ) = tokio::join!(
         probe_ollama(),
-        probe_cli("cli:opencode", "OpenCode", "opencode", "Open-source local coding agent", &path_env),
-        probe_cli("cli:claude", "Claude Code", "claude", "Anthropic coding CLI", &path_env),
-        probe_cli("cli:gemini", "Gemini CLI", "gemini", "Google long-context CLI", &path_env),
-        probe_cli("cli:codex", "OpenAI Codex", "codex", "OpenAI fast coding CLI", &path_env),
-        probe_cli("cli:aider", "Aider", "aider", "Git-aware local pair programmer", &path_env),
+        probe_cli(
+            "cli:opencode",
+            "OpenCode",
+            "opencode",
+            "Open-source local coding agent",
+            &path_env
+        ),
+        probe_cli(
+            "cli:claude",
+            "Claude Code",
+            "claude",
+            "Anthropic coding CLI",
+            &path_env
+        ),
+        probe_cli(
+            "cli:gemini",
+            "Gemini CLI",
+            "gemini",
+            "Google long-context CLI",
+            &path_env
+        ),
+        probe_cli(
+            "cli:codex",
+            "OpenAI Codex",
+            "codex",
+            "OpenAI fast coding CLI",
+            &path_env
+        ),
+        probe_cli(
+            "cli:aider",
+            "Aider",
+            "aider",
+            "Git-aware local pair programmer",
+            &path_env
+        ),
         detect_memory_gb()
     );
 

@@ -36,7 +36,10 @@ fn index_path() -> PathBuf {
     checkpoints_dir().join("index.json")
 }
 
-pub fn list_workspace_files(root: &str, max_entries: usize) -> Result<Vec<WorkspaceFileEntry>, String> {
+pub fn list_workspace_files(
+    root: &str,
+    max_entries: usize,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
     let root_path = Path::new(root);
     if !root_path.exists() {
         return Err(format!("Workspace directory does not exist: {root}"));
@@ -44,7 +47,12 @@ pub fn list_workspace_files(root: &str, max_entries: usize) -> Result<Vec<Worksp
 
     let mut out = Vec::new();
     walk_dir(root_path, root_path, 0, 3, max_entries, &mut out);
-    out.sort_by(|a, b| a.is_dir.cmp(&b.is_dir).reverse().then(a.rel_path.cmp(&b.rel_path)));
+    out.sort_by(|a, b| {
+        a.is_dir
+            .cmp(&b.is_dir)
+            .reverse()
+            .then(a.rel_path.cmp(&b.rel_path))
+    });
     Ok(out)
 }
 

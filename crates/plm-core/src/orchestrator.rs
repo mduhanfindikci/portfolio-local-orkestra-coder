@@ -21,13 +21,37 @@ fn should_use_swarm(req: &RunRequest) -> bool {
         RunStrategy::Auto => {
             let p = req.prompt.to_lowercase();
             let complex_keywords = [
-                "build", "create", "design", "plan", "code", "game", "app", "website", "api",
-                "refactor", "architecture", "analyze", "contract", "strategy", "dashboard",
-                "oyun", "yap", "tasarla", "planla", "kod", "uygulama", "site", "analiz",
-                "sözleşme", "strateji", "mimari", "senaryo", "hesapla", "oluştur",
+                "build",
+                "create",
+                "design",
+                "plan",
+                "code",
+                "game",
+                "app",
+                "website",
+                "api",
+                "refactor",
+                "architecture",
+                "analyze",
+                "contract",
+                "strategy",
+                "dashboard",
+                "oyun",
+                "yap",
+                "tasarla",
+                "planla",
+                "kod",
+                "uygulama",
+                "site",
+                "analiz",
+                "sözleşme",
+                "strateji",
+                "mimari",
+                "senaryo",
+                "hesapla",
+                "oluştur",
             ];
-            req.prompt.chars().count() > 55
-                || complex_keywords.iter().any(|k| p.contains(k))
+            req.prompt.chars().count() > 55 || complex_keywords.iter().any(|k| p.contains(k))
         }
     }
 }
@@ -299,7 +323,12 @@ where
             step: BrainStepStatus {
                 id: "fast-reply".to_string(),
                 lane: Lane::Build,
-                title: if is_tr { "Hızlı Yerel Yanıt" } else { "Fast Local Reply" }.to_string(),
+                title: if is_tr {
+                    "Hızlı Yerel Yanıt"
+                } else {
+                    "Fast Local Reply"
+                }
+                .to_string(),
                 model: fast_model.clone(),
                 status: "RUNNING".to_string(),
                 summary: fast_model.clone(),
@@ -355,7 +384,12 @@ where
             step: BrainStepStatus {
                 id: "fast-reply".to_string(),
                 lane: Lane::Build,
-                title: if is_tr { "Hızlı Yerel Yanıt" } else { "Fast Local Reply" }.to_string(),
+                title: if is_tr {
+                    "Hızlı Yerel Yanıt"
+                } else {
+                    "Fast Local Reply"
+                }
+                .to_string(),
                 model: fast_model.clone(),
                 status: "DONE".to_string(),
                 summary: format!("{fast_model} · {:.1}s", t0.elapsed().as_secs_f32()),
@@ -390,7 +424,12 @@ where
         step: BrainStepStatus {
             id: "plan".to_string(),
             lane: Lane::Plan,
-            title: if is_tr { "Planlama Ajanı" } else { "Planner Agent" }.to_string(),
+            title: if is_tr {
+                "Planlama Ajanı"
+            } else {
+                "Planner Agent"
+            }
+            .to_string(),
             model: fast_model.clone(),
             status: "RUNNING".to_string(),
             summary: if is_tr {
@@ -407,7 +446,10 @@ where
         run_id: req.run_id.clone(),
         lane: Lane::Plan,
         ts: now_hms(),
-        text: format!("Planner ({fast_model}) started for [{}]", req.profession_name),
+        text: format!(
+            "Planner ({fast_model}) started for [{}]",
+            req.profession_name
+        ),
     });
 
     let plan_msgs = vec![
@@ -459,7 +501,12 @@ where
         step: BrainStepStatus {
             id: "plan".to_string(),
             lane: Lane::Plan,
-            title: if is_tr { "Planlama Ajanı" } else { "Planner Agent" }.to_string(),
+            title: if is_tr {
+                "Planlama Ajanı"
+            } else {
+                "Planner Agent"
+            }
+            .to_string(),
             model: fast_model.clone(),
             status: "DONE".to_string(),
             summary: plan_first,
@@ -471,7 +518,10 @@ where
         run_id: req.run_id.clone(),
         lane: Lane::Plan,
         ts: now_hms(),
-        text: format!("Plan ready ({:.1}s) → piped to Critic & Builder", plan_ms as f32 / 1000.0),
+        text: format!(
+            "Plan ready ({:.1}s) → piped to Critic & Builder",
+            plan_ms as f32 / 1000.0
+        ),
     });
 
     // STEP 2: SILENT CRITIC / THINKER (uses second model if available, e.g. gemma4:12b!)
@@ -481,7 +531,12 @@ where
         step: BrainStepStatus {
             id: "think".to_string(),
             lane: Lane::Think,
-            title: if is_tr { "Düşünme & Kritik Ajanı" } else { "Think & Critic Agent" }.to_string(),
+            title: if is_tr {
+                "Düşünme & Kritik Ajanı"
+            } else {
+                "Think & Critic Agent"
+            }
+            .to_string(),
             model: critic_model.clone(),
             status: "RUNNING".to_string(),
             summary: if is_tr {
@@ -547,7 +602,12 @@ where
         step: BrainStepStatus {
             id: "think".to_string(),
             lane: Lane::Think,
-            title: if is_tr { "Düşünme & Kritik Ajanı" } else { "Think & Critic Agent" }.to_string(),
+            title: if is_tr {
+                "Düşünme & Kritik Ajanı"
+            } else {
+                "Think & Critic Agent"
+            }
+            .to_string(),
             model: critic_model.clone(),
             status: "DONE".to_string(),
             summary: critic_first,
@@ -559,7 +619,10 @@ where
         run_id: req.run_id.clone(),
         lane: Lane::Think,
         ts: now_hms(),
-        text: format!("Critic ({critic_model}) done ({:.1}s) → guardrails applied", think_ms as f32 / 1000.0),
+        text: format!(
+            "Critic ({critic_model}) done ({:.1}s) → guardrails applied",
+            think_ms as f32 / 1000.0
+        ),
     });
 
     // STEP 3: BUILDER / VIBECODER (streams LIVE straight into the Calm Chat foreground!)
@@ -663,7 +726,11 @@ where
             } else {
                 format!("{:.1}s", build_ms as f32 / 1000.0)
             },
-            detail: format!("Produced {} chars, {} code/preview artifact(s).", build_out.content.len(), art_count),
+            detail: format!(
+                "Produced {} chars, {} code/preview artifact(s).",
+                build_out.content.len(),
+                art_count
+            ),
             elapsed_ms: build_ms,
         },
     });
@@ -706,7 +773,12 @@ where
             step: BrainStepStatus {
                 id: "voice".to_string(),
                 lane: Lane::Voice,
-                title: if is_tr { "Sesli Özet" } else { "Voice Briefing" }.to_string(),
+                title: if is_tr {
+                    "Sesli Özet"
+                } else {
+                    "Voice Briefing"
+                }
+                .to_string(),
                 model: "macos-say".to_string(),
                 status: "DONE".to_string(),
                 summary: spoken.chars().take(72).collect(),

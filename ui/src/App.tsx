@@ -90,9 +90,7 @@ export function App() {
     useState<VibecoderArtifact | null>(null);
   const [profModalOpen, setProfModalOpen] = useState<boolean>(false);
 
-  const [workspacePath, setWorkspacePath] = useState<string>(
-    "/Users/duhan/Projeler/01-portfolio"
-  );
+  const [workspacePath, setWorkspacePath] = useState<string>("");
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
   const [toast, setToast] = useState<string | null>(null);
