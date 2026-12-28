@@ -6,5 +6,6 @@ src-tauri/target/
 src-tauri/gen/
 dist/
 *.dmg
+*.tsbuildinfo
 .DS_Store
 .env*.local
