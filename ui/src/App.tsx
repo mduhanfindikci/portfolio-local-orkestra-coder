@@ -70,7 +70,7 @@ export function App() {
   const [scanning, setScanning] = useState(false);
 
   const defaultProf = useMemo(
-    () => getProfessionById("software:oyun-gelistirici"),
+    () => getProfessionById("software:yazilim-gelistirici"),
     []
   );
   const [sessions, setSessions] = useState<ChatSession[]>(() => [
@@ -540,7 +540,7 @@ export function App() {
             type="button"
             onClick={() => setProfModalOpen(true)}
             className="hidden h-8 min-w-0 items-center gap-1.5 rounded-lg border border-subtle bg-canvas px-2.5 text-[12px] font-medium text-ink-primary hover:border-lane-plan/70 sm:flex"
-            title="100 Professions (G)"
+            title={`${t.professionsBtn} (G)`}
           >
             <span className="max-w-[140px] truncate lg:max-w-[190px]">
               {activeProfession.name}
@@ -561,13 +561,21 @@ export function App() {
                 setDrawerOpen(true);
               }
             }}
-            className={`h-8 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
+            className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
               drawerOpen && drawerTab === "vibecoder"
                 ? "border-lane-build bg-lane-build/15 text-lane-build"
                 : "border-subtle bg-canvas text-ink-secondary hover:border-strong hover:text-ink-primary"
             }`}
           >
-            {t.vibecoderBtn}
+            <span>{t.vibecoderBtn}</span>
+            {checkpoints.length > 0 && (
+              <span
+                title={t.vibeTabs.checkpoints}
+                className="rounded border border-lane-build/40 bg-lane-build/15 px-1 font-mono text-[10px] text-lane-build"
+              >
+                {checkpoints.length}
+              </span>
+            )}
           </button>
 
           <button
