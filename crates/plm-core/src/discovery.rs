@@ -2,8 +2,26 @@ use crate::types::{RuntimeInfo, SystemSnapshot};
 use serde::Deserialize;
 use std::env;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+static PROBE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static DISCOVERY_CACHE: OnceLock<Mutex<Option<(Instant, SystemSnapshot)>>> = OnceLock::new();
+
+fn probe_client() -> Option<&'static reqwest::Client> {
+    if let Some(c) = PROBE_HTTP_CLIENT.get() {
+        return Some(c);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .ok()?;
+    let _ = PROBE_HTTP_CLIENT.set(client);
+    PROBE_HTTP_CLIENT.get()
+}
 
 pub fn enriched_path() -> String {
     let home = env::var("HOME").unwrap_or_else(|_| "/Users".to_string());
@@ -50,12 +68,8 @@ struct OllamaModelDetails {
 }
 
 async fn probe_ollama() -> (bool, Vec<String>, Vec<RuntimeInfo>) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(1200))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return (false, vec![], vec![]),
+    let Some(client) = probe_client() else {
+        return (false, vec![], vec![]);
     };
 
     let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await else {
@@ -64,13 +78,13 @@ async fn probe_ollama() -> (bool, Vec<String>, Vec<RuntimeInfo>) {
             vec![],
             vec![RuntimeInfo {
                 id: "ollama-offline".to_string(),
-                name: "Ollama (Local LLM)".to_string(),
+                name: "Ollama (Local)".to_string(),
                 command: "ollama".to_string(),
                 category: "ollama".to_string(),
                 version: "offline".to_string(),
                 status: "OFFLINE".to_string(),
                 capabilities: vec![],
-                note: "Run 'ollama serve' for blazing Apple Silicon MLX inference".to_string(),
+                note: "Run 'ollama serve' for local Apple Silicon inference".to_string(),
             }],
         );
     };
@@ -112,14 +126,21 @@ async fn probe_ollama() -> (bool, Vec<String>, Vec<RuntimeInfo>) {
             version: format!("{param} · {runner}"),
             status: "READY".to_string(),
             capabilities: caps,
-            note: "Apple Silicon local model (native Rust streaming)".to_string(),
+            note: "100% local model on your Mac".to_string(),
         });
     }
 
     (true, names, infos)
 }
 
-async fn probe_cli(id: &str, name: &str, bin: &str, note: &str, path_env: &str) -> RuntimeInfo {
+async fn probe_cli(
+    id: &str,
+    name: &str,
+    bin: &str,
+    note: &str,
+    is_cloud: bool,
+    path_env: &str,
+) -> RuntimeInfo {
     let output = tokio::time::timeout(
         Duration::from_millis(1400),
         Command::new(bin)
@@ -128,6 +149,11 @@ async fn probe_cli(id: &str, name: &str, bin: &str, note: &str, path_env: &str) 
             .output(),
     )
     .await;
+
+    let mut caps = vec!["cli".to_string(), "code".to_string()];
+    if is_cloud {
+        caps.push("external_api".to_string());
+    }
 
     match output {
         Ok(Ok(out)) if out.status.success() => {
@@ -151,7 +177,7 @@ async fn probe_cli(id: &str, name: &str, bin: &str, note: &str, path_env: &str) 
                     ver
                 },
                 status: "READY".to_string(),
-                capabilities: vec!["cli".to_string(), "code".to_string()],
+                capabilities: caps,
                 note: note.to_string(),
             }
         }
@@ -184,6 +210,28 @@ async fn detect_memory_gb() -> u64 {
     16
 }
 
+pub async fn discover_system_cached(
+    workspace_override: Option<String>,
+    force_refresh: bool,
+) -> SystemSnapshot {
+    if !force_refresh {
+        let cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
+        if let Some((ts, mut snap)) = cache.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            if ts.elapsed() < DISCOVERY_CACHE_TTL {
+                if let Some(ws) = workspace_override {
+                    snap.workspace_path = ws;
+                }
+                return snap;
+            }
+        }
+    }
+
+    let snap = discover_system(workspace_override).await;
+    let cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), snap.clone()));
+    snap
+}
+
 pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapshot {
     let path_env = enriched_path();
 
@@ -199,37 +247,42 @@ pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapsh
         probe_ollama(),
         probe_cli(
             "cli:opencode",
-            "OpenCode",
+            "OpenCode (CLI)",
             "opencode",
-            "Open-source local coding agent",
+            "CLI agent (provider-dependent: local or cloud)",
+            true,
             &path_env
         ),
         probe_cli(
             "cli:claude",
-            "Claude Code",
+            "Claude Code (Cloud CLI)",
             "claude",
-            "Anthropic coding CLI",
+            "Sends prompts/context to Anthropic API",
+            true,
             &path_env
         ),
         probe_cli(
             "cli:gemini",
-            "Gemini CLI",
+            "Gemini CLI (Cloud CLI)",
             "gemini",
-            "Google long-context CLI",
+            "Sends prompts/context to Google API",
+            true,
             &path_env
         ),
         probe_cli(
             "cli:codex",
-            "OpenAI Codex",
+            "OpenAI Codex (Cloud CLI)",
             "codex",
-            "OpenAI fast coding CLI",
+            "Sends prompts/context to OpenAI API",
+            true,
             &path_env
         ),
         probe_cli(
             "cli:aider",
-            "Aider",
+            "Aider (CLI)",
             "aider",
-            "Git-aware local pair programmer",
+            "CLI pair coder (provider-dependent)",
+            true,
             &path_env
         ),
         detect_memory_gb()
@@ -247,7 +300,7 @@ pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapsh
         version: "native".to_string(),
         status: "READY".to_string(),
         capabilities: vec!["tts".to_string(), "en".to_string(), "tr".to_string()],
-        note: "Zero-API-key Apple voice synthesis".to_string(),
+        note: "100% local Apple voice synthesis".to_string(),
     });
 
     let workspace_path = workspace_override.unwrap_or_else(|| {

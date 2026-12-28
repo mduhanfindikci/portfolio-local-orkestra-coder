@@ -3,11 +3,12 @@ use plm_core::checkpoint::{
     undo_checkpoint, validate_workspace_root,
 };
 use plm_core::cli_runner::CancelSignal;
-use plm_core::discovery::discover_system;
+use plm_core::discovery::discover_system_cached;
 use plm_core::memory::{load_sessions_json, save_sessions_json};
-use plm_core::orchestrator::execute_run;
+use plm_core::orchestrator::{execute_run, verify_workspace_project};
 use plm_core::types::{
-    CheckpointRecord, EngineEvent, RunRequest, SystemSnapshot, WorkspaceFileEntry,
+    CheckpointRecord, EngineEvent, ProjectVerificationResult, RunRequest, SystemSnapshot,
+    WorkspaceFileEntry,
 };
 use plm_core::voice::VoiceController;
 use std::collections::HashMap;
@@ -56,8 +57,9 @@ fn require_authorized_workspace(
 async fn cmd_discover_system(
     state: State<'_, AppState>,
     workspace: Option<String>,
+    force_refresh: Option<bool>,
 ) -> Result<SystemSnapshot, String> {
-    let snap = discover_system(workspace).await;
+    let snap = discover_system_cached(workspace, force_refresh.unwrap_or(false)).await;
     if let Ok(canon) = validate_workspace_root(&snap.workspace_path) {
         let mut guard = state
             .authorized_workspace
@@ -68,6 +70,15 @@ async fn cmd_discover_system(
         }
     }
     Ok(snap)
+}
+
+#[tauri::command]
+async fn cmd_verify_workspace(
+    state: State<'_, AppState>,
+    workspace: String,
+) -> Result<ProjectVerificationResult, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    verify_workspace_project(&auth, CancelSignal::new()).await
 }
 
 #[tauri::command]
@@ -244,6 +255,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmd_discover_system,
             cmd_set_workspace,
+            cmd_verify_workspace,
             cmd_start_run,
             cmd_cancel_run,
             cmd_speak_text,

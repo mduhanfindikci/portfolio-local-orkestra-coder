@@ -17,6 +17,7 @@ import {
   stopVoice,
   subscribeEngineEvents,
   undoCheckpoint,
+  verifyWorkspace,
 } from "./lib/bridge";
 import { UI_TEXT, type Lang } from "./lib/i18n";
 import {
@@ -95,6 +96,8 @@ export function App() {
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState<boolean>(false);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -127,7 +130,7 @@ export function App() {
         activeWs = await setWorkspace(ws);
         setWorkspacePath(activeWs);
       }
-      const snap = await discoverSystem(activeWs);
+      const snap = await discoverSystem(activeWs, Boolean(ws));
       setSystem(snap);
       const resolvedWs = activeWs ?? snap.workspacePath;
       if (resolvedWs && !ws) {
@@ -209,7 +212,7 @@ export function App() {
 
               if (ev.type === "brain_log") {
                 const nextLogs = [
-                  ...(msg.brainLogs ?? []),
+                  ...(msg.brainLogs ?? []).slice(-199),
                   {
                     id: uid("lg"),
                     lane: ev.lane,
@@ -364,18 +367,36 @@ export function App() {
         setDrawerOpen(true);
       }
 
-      await startRun({
-        runId,
-        prompt: text,
-        lang,
-        strategy: useStrategy,
-        professionName: prof.name,
-        professionRolePrompt: prof.rolePrompt,
-        preferredModel: preferredModel || null,
-        voiceEnabled,
-        workspacePath,
-        history: historyPayload,
-      });
+      try {
+        await startRun({
+          runId,
+          prompt: text,
+          lang,
+          strategy: useStrategy,
+          professionName: prof.name,
+          professionRolePrompt: prof.rolePrompt,
+          preferredModel: preferredModel || null,
+          voiceEnabled,
+          workspacePath,
+          history: historyPayload,
+        });
+      } catch (err) {
+        setActiveRunId(null);
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  messages: s.messages.map((m) =>
+                    m.runId === runId
+                      ? { ...m, streaming: false, content: `Error: ${String(err)}` }
+                      : m
+                  ),
+                }
+              : s
+          )
+        );
+      }
     },
     [
       activeProfession,
@@ -423,6 +444,22 @@ export function App() {
     } catch (err) {
       setToast(String(err));
       setTimeout(() => setToast(null), 3200);
+    }
+  };
+
+  const handleVerifyProject = async () => {
+    if (!workspacePath) return;
+    setVerifying(true);
+    setVerifyOutput(null);
+    try {
+      const res = await verifyWorkspace(workspacePath);
+      setVerifyOutput(
+        `[${res.passed ? "PASS" : "FAIL"} · exit ${res.exitCode} · ${(res.elapsedMs / 1000).toFixed(1)}s] ${res.commandDisplay}\n${res.output}`
+      );
+    } catch (err) {
+      setVerifyOutput(`ERROR: ${String(err)}`);
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -1003,6 +1040,9 @@ export function App() {
           checkpoints={checkpoints}
           onApplyArtifact={handleApplyFile}
           onUndoCheckpoint={handleUndo}
+          onVerifyWorkspace={handleVerifyProject}
+          verifyingWorkspace={verifying}
+          verifyOutput={verifyOutput}
           toast={toast}
         />
       </div>

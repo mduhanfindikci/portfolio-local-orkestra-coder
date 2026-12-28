@@ -1,6 +1,7 @@
 import type {
   CheckpointRecord,
   EngineEvent,
+  ProjectVerificationResult,
   RunStrategy,
   SystemSnapshot,
   WorkspaceFileEntry,
@@ -17,12 +18,14 @@ export function isTauriRuntime(): boolean {
 }
 
 export async function discoverSystem(
-  workspace?: string
+  workspace?: string,
+  forceRefresh = false
 ): Promise<SystemSnapshot> {
   if (isTauriRuntime()) {
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke<SystemSnapshot>("cmd_discover_system", {
       workspace: workspace ?? null,
+      forceRefresh,
     });
   }
 
@@ -323,6 +326,24 @@ export async function setWorkspace(workspace: string): Promise<string> {
     return invoke<string>("cmd_set_workspace", { workspace });
   }
   return workspace;
+}
+
+export async function verifyWorkspace(
+  workspace: string
+): Promise<ProjectVerificationResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<ProjectVerificationResult>("cmd_verify_workspace", {
+      workspace,
+    });
+  }
+  return {
+    commandDisplay: "browser preview (no local shell)",
+    exitCode: 0,
+    passed: true,
+    elapsedMs: 1,
+    output: "Run inside the native macOS app to execute real cargo check / npm run build.",
+  };
 }
 
 export async function listWorkspaceFiles(

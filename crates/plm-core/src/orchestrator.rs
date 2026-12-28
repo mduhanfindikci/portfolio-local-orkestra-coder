@@ -1,11 +1,13 @@
-use crate::cli_runner::{run_local_cli, CancelSignal};
-use crate::discovery::discover_system;
+use crate::checkpoint::validate_workspace_root;
+use crate::cli_runner::{run_command_streaming, run_local_cli, CancelSignal};
+use crate::discovery::discover_system_cached;
 use crate::ollama::{stream_chat, OllamaMessage};
 use crate::types::{
-    BrainStepStatus, EngineEvent, Lane, RunRequest, RunStrategy, VibecoderArtifact,
+    BrainStepStatus, ChatHistoryItem, EngineEvent, Lane, ProjectVerificationResult, RunRequest,
+    RunStrategy, VibecoderArtifact,
 };
 use chrono::Local;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 fn now_hms() -> String {
@@ -54,36 +56,53 @@ fn should_use_swarm(req: &RunRequest) -> bool {
     }
 }
 
-fn pick_models(models: &[String], preferred: Option<&str>) -> (String, String) {
-    if let Some(pref) = preferred {
-        if let Some(m) = pref.strip_prefix("ollama:") {
-            let second = models
-                .iter()
-                .find(|x| x.as_str() != m)
-                .cloned()
-                .unwrap_or_else(|| m.to_string());
-            return (m.to_string(), second);
-        }
-    }
+/// Selects models thoughtfully for Apple Silicon Unified Memory:
+/// - On machines with < 24 GB RAM, keeps Planner/Critic/Builder on the SAME loaded model
+///   to avoid expensive mid-run model swap/thrashing in Ollama.
+/// - On machines with >= 24 GB RAM and 2+ models, allows a distinct Critic model.
+pub fn pick_models(models: &[String], preferred: Option<&str>, memory_gb: u64) -> (String, String) {
+    let primary = if let Some(m) = preferred.and_then(|p| p.strip_prefix("ollama:")) {
+        m.to_string()
+    } else {
+        models
+            .iter()
+            .find(|m| m.to_lowercase().contains("qwen"))
+            .or_else(|| models.first())
+            .cloned()
+            .unwrap_or_else(|| "qwen3.5:9b".to_string())
+    };
 
-    // Prefer fast model (qwen3.5 / smaller) for quick planning & chat, larger/second model (gemma4) for critique
-    let fast = models
-        .iter()
-        .find(|m| m.to_lowercase().contains("qwen"))
-        .or_else(|| models.first())
-        .cloned()
-        .unwrap_or_else(|| "qwen3.5:9b".to_string());
+    let critic = if memory_gb >= 24 {
+        models
+            .iter()
+            .find(|m| m.as_str() != primary.as_str())
+            .cloned()
+            .unwrap_or_else(|| primary.clone())
+    } else {
+        primary.clone()
+    };
 
-    let critic = models
-        .iter()
-        .find(|m| m.as_str() != fast.as_str())
-        .cloned()
-        .unwrap_or_else(|| fast.clone());
-
-    (fast, critic)
+    (primary, critic)
 }
 
-fn extract_artifacts(markdown: &str) -> Vec<VibecoderArtifact> {
+fn format_recent_context(history: &[ChatHistoryItem]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let recent: Vec<String> = history
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(|h| {
+            let snippet: String = h.content.chars().take(260).collect();
+            format!("{}: {}", h.role.to_uppercase(), snippet)
+        })
+        .collect();
+    format!("\n\nRECENT CONVERSATION CONTEXT:\n{}\n", recent.join("\n"))
+}
+
+pub fn extract_artifacts(markdown: &str) -> Vec<VibecoderArtifact> {
     let mut artifacts = Vec::new();
     let mut rest = markdown;
     let mut idx = 0usize;
@@ -165,10 +184,75 @@ fn summarize_for_voice(answer: &str, lang: &str) -> String {
     if first_plain.chars().count() > 20 {
         first_plain.chars().take(210).collect()
     } else if lang == "tr" {
-        "Görev tamamlandı. Sonuç ve üretilen çıktılar sohbet ekranında hazır.".to_string()
+        "Görev tamamlandı. Sonuç sohbet ekranında hazır.".to_string()
     } else {
-        "Task complete. The answer and deliverables are ready in your workspace.".to_string()
+        "Task complete. The answer is ready in your workspace.".to_string()
     }
+}
+
+/// Real opt-in project verification: detects Cargo.toml or package.json in the authorized
+/// workspace and runs a real compiler/build check (`cargo check` or `npm run build`),
+/// returning the real exit code and output (never LLM self-approval).
+pub async fn verify_workspace_project(
+    workspace: &str,
+    cancel: CancelSignal,
+) -> Result<ProjectVerificationResult, String> {
+    let root = validate_workspace_root(workspace)?;
+    let t0 = Instant::now();
+
+    let (bin, args, display): (&str, Vec<String>, String) = if root.join("Cargo.toml").exists() {
+        (
+            "cargo",
+            vec!["check".to_string(), "--workspace".to_string()],
+            "cargo check --workspace".to_string(),
+        )
+    } else if root.join("package.json").exists() {
+        (
+            "npm",
+            vec!["run".to_string(), "build".to_string()],
+            "npm run build".to_string(),
+        )
+    } else {
+        return Err(
+            "No Cargo.toml or package.json found in the active workspace to verify.".to_string(),
+        );
+    };
+
+    let res = run_command_streaming(
+        bin,
+        &args,
+        Some(&root.to_string_lossy()),
+        Duration::from_secs(90),
+        cancel,
+        |_, _| {},
+    )
+    .await?;
+
+    let combined = if res.stderr.trim().is_empty() {
+        res.stdout
+    } else if res.stdout.trim().is_empty() {
+        res.stderr
+    } else {
+        format!("{}\n--- stderr ---\n{}", res.stdout, res.stderr)
+    };
+
+    let tail: String = combined
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(ProjectVerificationResult {
+        command_display: display,
+        exit_code: res.exit_code,
+        passed: !res.cancelled && res.exit_code == 0,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        output: tail,
+    })
 }
 
 pub async fn execute_run<FEmit>(
@@ -180,7 +264,7 @@ where
     FEmit: Fn(EngineEvent) + Send + Sync + Clone + 'static,
 {
     let run_start = Instant::now();
-    let snapshot = discover_system(req.workspace_path.clone()).await;
+    let snapshot = discover_system_cached(req.workspace_path.clone(), false).await;
     let use_swarm = should_use_swarm(&req);
     let is_tr = req.lang == "tr";
 
@@ -198,14 +282,15 @@ where
                 step: BrainStepStatus {
                     id: step_id.clone(),
                     lane: Lane::Build,
-                    title: format!("Local CLI ({pref})"),
+                    title: format!("CLI Agent ({pref})"),
                     model: pref.to_string(),
                     status: "RUNNING".to_string(),
                     summary: if is_tr {
-                        "Yerel CLI aracı doğrudan çalıştırılıyor...".to_string()
+                        "Harici CLI aracı çalıştırılıyor (bulut API kullanabilir)..."
                     } else {
-                        "Running your local CLI agent directly...".to_string()
-                    },
+                        "Running CLI agent (may send context to external API)..."
+                    }
+                    .to_string(),
                     detail: String::new(),
                     elapsed_ms: 0,
                 },
@@ -238,18 +323,20 @@ where
 
             match res {
                 Ok(out) => {
-                    for art in extract_artifacts(&out.stdout) {
-                        emit(EngineEvent::ArtifactReady {
-                            run_id: req.run_id.clone(),
-                            artifact: art,
-                        });
+                    if !out.cancelled {
+                        for art in extract_artifacts(&out.stdout) {
+                            emit(EngineEvent::ArtifactReady {
+                                run_id: req.run_id.clone(),
+                                artifact: art,
+                            });
+                        }
                     }
                     emit(EngineEvent::BrainStep {
                         run_id: req.run_id.clone(),
                         step: BrainStepStatus {
                             id: step_id,
                             lane: Lane::Build,
-                            title: format!("Local CLI ({pref})"),
+                            title: format!("CLI Agent ({pref})"),
                             model: pref.to_string(),
                             status: if out.cancelled { "SKIPPED" } else { "DONE" }.to_string(),
                             summary: if out.cancelled {
@@ -259,9 +346,9 @@ where
                                     "Cancelled"
                                 }
                             } else if is_tr {
-                                "Tamamlandı"
+                                "Tamamlandı (exit 0)"
                             } else {
-                                "Completed"
+                                "Completed (exit 0)"
                             }
                             .to_string(),
                             detail: out.stdout.chars().take(1200).collect(),
@@ -276,12 +363,20 @@ where
                     return Ok(out.stdout);
                 }
                 Err(err) => {
-                    emit(EngineEvent::BrainLog {
+                    emit(EngineEvent::BrainStep {
                         run_id: req.run_id.clone(),
-                        lane: Lane::Think,
-                        ts: now_hms(),
-                        text: format!("CLI fallback ({err}) — switching to local Ollama."),
+                        step: BrainStepStatus {
+                            id: step_id,
+                            lane: Lane::Build,
+                            title: format!("CLI Agent ({pref})"),
+                            model: pref.to_string(),
+                            status: "ERROR".to_string(),
+                            summary: err.clone(),
+                            detail: err.clone(),
+                            elapsed_ms: run_start.elapsed().as_millis() as u64,
+                        },
                     });
+                    return Err(err);
                 }
             }
         }
@@ -295,9 +390,9 @@ where
             primary_model: "local-offline".to_string(),
         });
         let msg = if is_tr {
-            "Yerel Ollama sunucusuna şu an ulaşılamıyor.\n\nMac'inde tam güçle yerel modelleri çalıştırmak için Terminal'de şunu çalıştır:\n```bash\nollama serve\n```\nArdından üst bardan yenile veya mesajını tekrar gönder — `qwen3.5:9b`, `gemma4:12b` veya kurulu tüm modellerin otomatik algılanıp arka planda planlama + düşünme + kodlama yapacaktır."
+            "Yerel Ollama sunucusuna şu an ulaşılamıyor.\n\nYerel modelleri çalıştırmak için Terminal'de şunu başlat:\n```bash\nollama serve\n```\nArdından Yenile'ye basıp mesajını tekrar gönder."
         } else {
-            "Local Ollama server is currently unreachable.\n\nStart Ollama on your Mac to run local AI models at full Apple Silicon speed:\n```bash\nollama serve\n```\nThen send your message again — your local models will automatically power background planning, critique, and Vibecoder builds."
+            "Local Ollama server is currently unreachable.\n\nStart Ollama locally in Terminal:\n```bash\nollama serve\n```\nThen click Rescan and send your message again."
         };
         emit(EngineEvent::ChatDelta {
             run_id: req.run_id.clone(),
@@ -311,12 +406,15 @@ where
         return Ok(msg.to_string());
     }
 
-    let (fast_model, critic_model) =
-        pick_models(&snapshot.ollama_models, req.preferred_model.as_deref());
+    let (fast_model, critic_model) = pick_models(
+        &snapshot.ollama_models,
+        req.preferred_model.as_deref(),
+        snapshot.memory_gb,
+    );
     let resolved_name = if req.strategy == RunStrategy::Vibecoder {
-        "vibecoder_swarm"
+        "vibecoder_pipeline"
     } else if use_swarm {
-        "background_swarm"
+        "staged_pipeline"
     } else {
         "fast_path"
     };
@@ -333,7 +431,7 @@ where
         "Respond clearly and concisely in English."
     };
 
-    // FAST PATH: instant calm chat without overhead
+    // FAST PATH: single direct local model call
     if !use_swarm {
         let t0 = Instant::now();
         emit(EngineEvent::BrainStep {
@@ -342,9 +440,9 @@ where
                 id: "fast-reply".to_string(),
                 lane: Lane::Build,
                 title: if is_tr {
-                    "Hızlı Yerel Yanıt"
+                    "Doğrudan Yerel Yanıt"
                 } else {
-                    "Fast Local Reply"
+                    "Direct Local Reply"
                 }
                 .to_string(),
                 model: fast_model.clone(),
@@ -390,6 +488,15 @@ where
         )
         .await?;
 
+        if cancel.is_cancelled() {
+            emit(EngineEvent::RunFinished {
+                run_id: req.run_id.clone(),
+                elapsed_ms: run_start.elapsed().as_millis() as u64,
+                cancelled: true,
+            });
+            return Ok(out.content);
+        }
+
         for art in extract_artifacts(&out.content) {
             emit(EngineEvent::ArtifactReady {
                 run_id: req.run_id.clone(),
@@ -403,9 +510,9 @@ where
                 id: "fast-reply".to_string(),
                 lane: Lane::Build,
                 title: if is_tr {
-                    "Hızlı Yerel Yanıt"
+                    "Doğrudan Yerel Yanıt"
                 } else {
-                    "Fast Local Reply"
+                    "Direct Local Reply"
                 }
                 .to_string(),
                 model: fast_model.clone(),
@@ -416,7 +523,7 @@ where
             },
         });
 
-        if req.voice_enabled && !cancel.is_cancelled() {
+        if req.voice_enabled {
             emit(EngineEvent::VoiceSpoken {
                 run_id: req.run_id.clone(),
                 text: summarize_for_voice(&out.content, &req.lang),
@@ -426,16 +533,17 @@ where
         emit(EngineEvent::RunFinished {
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
-            cancelled: cancel.is_cancelled(),
+            cancelled: false,
         });
         return Ok(out.content);
     }
 
     // =========================================================================
-    // SILENT BACKGROUND SWARM: PLAN -> THINK/CRITIC -> BUILD (Live Chat) -> VERIFY
+    // STAGED BACKGROUND PIPELINE: PLAN -> CRITIC -> BUILD -> FORMAT CHECK
     // =========================================================================
+    let recent_ctx = format_recent_context(&req.history);
 
-    // STEP 1: SILENT PLANNER
+    // STEP 1: BACKGROUND PLANNER
     let t_plan = Instant::now();
     emit(EngineEvent::BrainStep {
         run_id: req.run_id.clone(),
@@ -453,7 +561,7 @@ where
             summary: if is_tr {
                 "Arka planda strateji ve adımlar çıkarılıyor..."
             } else {
-                "Drafting architecture & steps in background..."
+                "Drafting structure & steps in background..."
             }
             .to_string(),
             detail: String::new(),
@@ -474,13 +582,13 @@ where
         OllamaMessage {
             role: "system".to_string(),
             content: format!(
-                "You are a concise background Planner Agent for role '{}'. Output ONLY 4 crisp bullet points: goal, key structure/files, edge cases to watch, and deliverable format. Max 90 words. {}",
+                "You are a concise background Planner Agent for role '{}'. Output ONLY 4 crisp bullet points: goal, structure/files, key risks, and output format. Max 90 words. {}",
                 req.profession_name, lang_directive
             ),
         },
         OllamaMessage {
             role: "user".to_string(),
-            content: req.prompt.clone(),
+            content: format!("{}{}", req.prompt, recent_ctx),
         },
     ];
 
@@ -537,12 +645,12 @@ where
         lane: Lane::Plan,
         ts: now_hms(),
         text: format!(
-            "Plan ready ({:.1}s) → piped to Critic & Builder",
+            "Plan done ({:.1}s) → forwarded to Critic",
             plan_ms as f32 / 1000.0
         ),
     });
 
-    // STEP 2: SILENT CRITIC / THINKER (uses second model if available, e.g. gemma4:12b!)
+    // STEP 2: BACKGROUND CRITIC
     let t_think = Instant::now();
     emit(EngineEvent::BrainStep {
         run_id: req.run_id.clone(),
@@ -550,17 +658,17 @@ where
             id: "think".to_string(),
             lane: Lane::Think,
             title: if is_tr {
-                "Düşünme & Kritik Ajanı"
+                "Kritik Ajanı"
             } else {
-                "Think & Critic Agent"
+                "Critic Agent"
             }
             .to_string(),
             model: critic_model.clone(),
             status: "RUNNING".to_string(),
             summary: if is_tr {
-                "Kör noktalar ve kalite riskleri taranıyor..."
+                "Kör noktalar ve riskler taranıyor..."
             } else {
-                "Reviewing plan for blind spots & quality..."
+                "Reviewing plan for blind spots & risks..."
             }
             .to_string(),
             detail: String::new(),
@@ -572,15 +680,15 @@ where
         OllamaMessage {
             role: "system".to_string(),
             content: format!(
-                "You are a sharp background Critic Agent. Given the user's request and the Planner's draft, output ONLY 3 ultra-concise improvements or edge-case warnings so the final deliverable is extraordinary. Max 75 words. {}",
+                "You are a concise background Critic Agent. Given the request and Planner draft, output ONLY 3 concrete edge-case warnings or improvements. Max 75 words. {}",
                 lang_directive
             ),
         },
         OllamaMessage {
             role: "user".to_string(),
             content: format!(
-                "REQUEST:\n{}\n\nPLANNER DRAFT:\n{}",
-                req.prompt, plan_out.content
+                "REQUEST:\n{}{}\n\nPLANNER DRAFT:\n{}",
+                req.prompt, recent_ctx, plan_out.content
             ),
         },
     ];
@@ -621,9 +729,9 @@ where
             id: "think".to_string(),
             lane: Lane::Think,
             title: if is_tr {
-                "Düşünme & Kritik Ajanı"
+                "Kritik Ajanı"
             } else {
-                "Think & Critic Agent"
+                "Critic Agent"
             }
             .to_string(),
             model: critic_model.clone(),
@@ -638,12 +746,12 @@ where
         lane: Lane::Think,
         ts: now_hms(),
         text: format!(
-            "Critic ({critic_model}) done ({:.1}s) → guardrails applied",
+            "Critic ({critic_model}) done ({:.1}s) → forwarded to Builder",
             think_ms as f32 / 1000.0
         ),
     });
 
-    // STEP 3: BUILDER / VIBECODER (streams LIVE straight into the Calm Chat foreground!)
+    // STEP 3: BUILDER / VIBECODER (streams LIVE straight into the Calm Chat foreground)
     let t_build = Instant::now();
     let is_vibe = req.strategy == RunStrategy::Vibecoder;
     emit(EngineEvent::BrainStep {
@@ -652,12 +760,13 @@ where
             id: "build".to_string(),
             lane: Lane::Build,
             title: if is_vibe {
-                "Vibecoder Builder".to_string()
+                "Vibecoder Builder"
             } else if is_tr {
-                "Üretim Ajanı".to_string()
+                "Üretim Ajanı"
             } else {
-                "Builder Agent".to_string()
-            },
+                "Builder Agent"
+            }
+            .to_string(),
             model: fast_model.clone(),
             status: "RUNNING".to_string(),
             summary: if is_tr {
@@ -672,7 +781,7 @@ where
     });
 
     let vibecoder_extra = if is_vibe {
-        "VIBECODER MODE ACTIVE: When building any UI, game, calculator, dashboard, or interactive tool, include ONE complete, self-contained, immediately runnable ```html index.html``` code block with clean dark/light craft styling (no external CDN dependencies required, inline CSS + JS) so the user sees a live interactive preview right away. Keep prose concise."
+        "VIBECODER MODE ACTIVE: When building any UI, game, calculator, dashboard, or interactive tool, include ONE complete, self-contained, immediately runnable ```html index.html``` code block with inline CSS + JS and ZERO external CDN links so the sandboxed offline preview renders cleanly. Keep prose concise."
     } else {
         "Deliver a crisp, structured, immediately usable final answer incorporating the Planner's structure and Critic's safeguards. Avoid filler."
     };
@@ -693,7 +802,7 @@ where
     build_msgs.push(OllamaMessage {
         role: "user".to_string(),
         content: format!(
-            "USER REQUEST:\n{}\n\n[BACKGROUND PLANNER]:\n{}\n\n[BACKGROUND CRITIC GUARDRAILS]:\n{}\n\nNow write the clean final response directly for the user.",
+            "USER REQUEST:\n{}\n\n[BACKGROUND PLANNER]:\n{}\n\n[BACKGROUND CRITIC NOTES]:\n{}\n\nWrite the clean final response directly for the user.",
             req.prompt, plan_out.content, critic_out.content
         ),
     });
@@ -715,6 +824,15 @@ where
     )
     .await?;
 
+    if cancel.is_cancelled() {
+        emit(EngineEvent::RunFinished {
+            run_id: req.run_id.clone(),
+            elapsed_ms: run_start.elapsed().as_millis() as u64,
+            cancelled: true,
+        });
+        return Ok(build_out.content);
+    }
+
     let build_ms = t_build.elapsed().as_millis() as u64;
     let artifacts = extract_artifacts(&build_out.content);
     let art_count = artifacts.len();
@@ -731,21 +849,22 @@ where
             id: "build".to_string(),
             lane: Lane::Build,
             title: if is_vibe {
-                "Vibecoder Builder".to_string()
+                "Vibecoder Builder"
             } else if is_tr {
-                "Üretim Ajanı".to_string()
+                "Üretim Ajanı"
             } else {
-                "Builder Agent".to_string()
-            },
+                "Builder Agent"
+            }
+            .to_string(),
             model: fast_model.clone(),
             status: "DONE".to_string(),
             summary: if art_count > 0 {
-                format!("{art_count} artifact(s) · {:.1}s", build_ms as f32 / 1000.0)
+                format!("{art_count} block(s) · {:.1}s", build_ms as f32 / 1000.0)
             } else {
                 format!("{:.1}s", build_ms as f32 / 1000.0)
             },
             detail: format!(
-                "Produced {} chars, {} code/preview artifact(s).",
+                "Produced {} chars, {} code block(s).",
                 build_out.content.len(),
                 art_count
             ),
@@ -753,33 +872,37 @@ where
         },
     });
 
-    // STEP 4: INSTANT VERIFIER GATE
-    let balanced_fences = build_out.content.matches("```").count() % 2 == 0;
-    let verify_ok = !build_out.content.trim().is_empty() && balanced_fences;
+    // STEP 4: HONEST FORMAT CHECK (Explicitly NOT a compiler/test verification!)
+    let balanced_fences = build_out.content.matches("```").count().is_multiple_of(2);
+    let format_ok = !build_out.content.trim().is_empty() && balanced_fences;
     emit(EngineEvent::BrainStep {
         run_id: req.run_id.clone(),
         step: BrainStepStatus {
-            id: "verify".to_string(),
+            id: "format-check".to_string(),
             lane: Lane::Verify,
-            title: if is_tr { "Doğrulama Kapısı" } else { "Verifier Gate" }.to_string(),
-            model: "plm-rust-gate".to_string(),
-            status: if verify_ok { "DONE" } else { "ERROR" }.to_string(),
-            summary: if verify_ok {
+            title: if is_tr {
+                "Biçim Kontrolü"
+            } else {
+                "Format Check"
+            }
+            .to_string(),
+            model: "local-parser".to_string(),
+            status: if format_ok { "DONE" } else { "ERROR" }.to_string(),
+            summary: if format_ok {
                 if is_tr {
-                    format!("Geçti · {} çıktı bloğu doğrulandı", art_count)
+                    format!("Kod blokları dengeli ({art_count} blok) · Derleme testi değil")
                 } else {
-                    format!("Passed · {} deliverable(s) verified", art_count)
+                    format!("Markdown fences balanced ({art_count} block(s)) · Not a build check")
                 }
             } else if is_tr {
-                "Kod bloğu kapanışı eksik olabilir".to_string()
+                "Kapanmamış kod bloğu (```) tespit edildi".to_string()
             } else {
-                "Unclosed code fence detected".to_string()
+                "Unclosed markdown code fence (```) detected".to_string()
             },
             detail: format!(
-                "Syntax fences balanced: {balanced_fences} | Artifacts extracted: {art_count} | Total latency: {:.1}s",
-                run_start.elapsed().as_secs_f32()
+                "Balanced fences: {balanced_fences} | Code blocks extracted: {art_count} | For real compile/build verification, use 'Run Project Check' in Vibecoder."
             ),
-            elapsed_ms: 12,
+            elapsed_ms: 1,
         },
     });
 
@@ -801,7 +924,7 @@ where
                 status: "DONE".to_string(),
                 summary: spoken.chars().take(72).collect(),
                 detail: spoken.clone(),
-                elapsed_ms: 20,
+                elapsed_ms: 15,
             },
         });
         emit(EngineEvent::VoiceSpoken {

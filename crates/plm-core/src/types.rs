@@ -134,6 +134,16 @@ pub enum EngineEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectVerificationResult {
+    pub command_display: String,
+    pub exit_code: i32,
+    pub passed: bool,
+    pub elapsed_ms: u64,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceFileEntry {
     pub rel_path: String,
     pub is_dir: bool,

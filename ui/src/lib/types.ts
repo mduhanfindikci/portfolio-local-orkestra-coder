@@ -75,6 +75,14 @@ export interface ChatSession {
   messages: ChatMessage[];
 }
 
+export interface ProjectVerificationResult {
+  commandDisplay: string;
+  exitCode: number;
+  passed: boolean;
+  elapsedMs: number;
+  output: string;
+}
+
 export interface WorkspaceFileEntry {
   relPath: string;
   isDir: boolean;

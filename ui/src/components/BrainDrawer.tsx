@@ -27,6 +27,9 @@ interface BrainDrawerProps {
   checkpoints: CheckpointRecord[];
   onApplyArtifact: (relPath: string, content: string, label: string) => Promise<void>;
   onUndoCheckpoint: (id: string) => Promise<void>;
+  onVerifyWorkspace: () => Promise<void>;
+  verifyingWorkspace: boolean;
+  verifyOutput: string | null;
   toast: string | null;
 }
 
@@ -48,6 +51,9 @@ export function BrainDrawer({
   checkpoints,
   onApplyArtifact,
   onUndoCheckpoint,
+  onVerifyWorkspace,
+  verifyingWorkspace,
+  verifyOutput,
   toast,
 }: BrainDrawerProps) {
   const t = UI_TEXT[lang];
@@ -56,10 +62,15 @@ export function BrainDrawer({
   >("preview");
   const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
   const [targetFileInput, setTargetFileInput] = useState<string>("");
+  const [lastArtifactId, setLastArtifactId] = useState<string | null>(null);
 
   if (!open) return null;
 
   const activeArt = selectedArtifact ?? artifacts[0] ?? null;
+  if ((activeArt?.id ?? null) !== lastArtifactId) {
+    setLastArtifactId(activeArt?.id ?? null);
+    setTargetFileInput(activeArt?.filePath ?? "");
+  }
   const resolvedPath =
     targetFileInput.trim() ||
     activeArt?.filePath ||
@@ -385,7 +396,26 @@ export function BrainDrawer({
                 >
                   {t.rescan}
                 </button>
+                <button
+                  type="button"
+                  onClick={onVerifyWorkspace}
+                  disabled={verifyingWorkspace}
+                  className="shrink-0 rounded-md border border-lane-build/60 bg-lane-build/10 px-2.5 py-1.5 text-[11.5px] font-medium text-lane-build hover:bg-lane-build/20 disabled:opacity-50"
+                >
+                  {verifyingWorkspace
+                    ? lang === "tr"
+                      ? "Kontrol..."
+                      : "Checking..."
+                    : lang === "tr"
+                      ? "Derleme Kontrolü"
+                      : "Build Check"}
+                </button>
               </div>
+              {verifyOutput && (
+                <pre className="max-h-40 shrink-0 overflow-auto border-b border-subtle bg-input p-2.5 font-mono text-[11px] leading-relaxed text-ink-secondary">
+                  {verifyOutput}
+                </pre>
+              )}
               <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-subtle/60 p-2 font-mono text-[11.5px]">
                 {workspaceFiles.map((f) => (
                   <div
