@@ -76,7 +76,14 @@ async fn cmd_discover_system(
 async fn cmd_verify_workspace(
     state: State<'_, AppState>,
     workspace: String,
+    confirmed: bool,
 ) -> Result<ProjectVerificationResult, String> {
+    if !confirmed {
+        return Err(
+            "Build Check requires explicit user confirmation before executing workspace build scripts."
+                .to_string(),
+        );
+    }
     let auth = require_authorized_workspace(&state, &workspace)?;
     verify_workspace_project(&auth, CancelSignal::new()).await
 }

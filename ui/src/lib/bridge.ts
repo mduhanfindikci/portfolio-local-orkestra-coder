@@ -266,14 +266,16 @@ export async function startRun(payload: {
       type: "brain_step",
       run_id: rid,
       step: {
-        id: "verify",
+        id: "format-check",
         lane: "VERIFY",
-        title: isTr ? "Doğrulama Kapısı" : "Verifier Gate",
-        model: "plm-rust-gate",
+        title: isTr ? "Biçim Kontrolü" : "Format Check",
+        model: "local-parser",
         status: "DONE",
-        summary: isTr ? "Geçti · Sıfır hata" : "Passed · Zero errors",
-        detail: "Syntax & completeness verified.",
-        elapsedMs: 12,
+        summary: isTr
+          ? "Kod blokları dengeli · Derleme testi değil"
+          : "Markdown fences balanced · Not a build check",
+        detail: "Markdown fence check only. Use Build Check for real compilation.",
+        elapsedMs: 1,
       },
     });
     emitBrowserEvent({
@@ -329,12 +331,19 @@ export async function setWorkspace(workspace: string): Promise<string> {
 }
 
 export async function verifyWorkspace(
-  workspace: string
+  workspace: string,
+  confirmed: boolean
 ): Promise<ProjectVerificationResult> {
+  if (!confirmed) {
+    throw new Error(
+      "Build Check requires explicit confirmation before executing project scripts."
+    );
+  }
   if (isTauriRuntime()) {
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke<ProjectVerificationResult>("cmd_verify_workspace", {
       workspace,
+      confirmed,
     });
   }
   return {

@@ -49,3 +49,20 @@ test("BrainDrawer injects restrictive preview CSP into sandboxed iframe", () => 
   assert.match(src, /sandbox="allow-scripts"/);
   assert.match(src, /referrerPolicy="no-referrer"/);
 });
+
+test("Build Check requires explicit UI confirmation and Rust IPC confirmed flag", () => {
+  const drawerSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  assert.match(drawerSrc, /role="alertdialog"/);
+  assert.match(drawerSrc, /confirmVerifyOpen/);
+  assert.match(drawerSrc, /onVerifyWorkspace\(true\)/);
+
+  const rustSrc = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "src", "lib.rs"),
+    "utf8"
+  );
+  assert.match(rustSrc, /async fn cmd_verify_workspace\([\s\S]*confirmed:\s*bool/);
+  assert.match(rustSrc, /if !confirmed \{/);
+});

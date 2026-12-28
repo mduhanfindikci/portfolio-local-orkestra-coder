@@ -447,12 +447,12 @@ export function App() {
     }
   };
 
-  const handleVerifyProject = async () => {
-    if (!workspacePath) return;
+  const handleVerifyProject = async (confirmed: boolean) => {
+    if (!workspacePath || !confirmed) return;
     setVerifying(true);
     setVerifyOutput(null);
     try {
-      const res = await verifyWorkspace(workspacePath);
+      const res = await verifyWorkspace(workspacePath, confirmed);
       setVerifyOutput(
         `[${res.passed ? "PASS" : "FAIL"} · exit ${res.exitCode} · ${(res.elapsedMs / 1000).toFixed(1)}s] ${res.commandDisplay}\n${res.output}`
       );

@@ -27,7 +27,7 @@ interface BrainDrawerProps {
   checkpoints: CheckpointRecord[];
   onApplyArtifact: (relPath: string, content: string, label: string) => Promise<void>;
   onUndoCheckpoint: (id: string) => Promise<void>;
-  onVerifyWorkspace: () => Promise<void>;
+  onVerifyWorkspace: (confirmed: boolean) => Promise<void>;
   verifyingWorkspace: boolean;
   verifyOutput: string | null;
   toast: string | null;
@@ -72,8 +72,21 @@ export function BrainDrawer({
   const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
   const [targetFileInput, setTargetFileInput] = useState<string>("");
   const [lastArtifactId, setLastArtifactId] = useState<string | null>(null);
+  const [confirmVerifyOpen, setConfirmVerifyOpen] = useState<boolean>(false);
+  const [lastWorkspacePath, setLastWorkspacePath] = useState<string>(workspacePath);
 
   if (!open) return null;
+
+  if (workspacePath !== lastWorkspacePath) {
+    setLastWorkspacePath(workspacePath);
+    setConfirmVerifyOpen(false);
+  }
+
+  const detectedVerifyCmd = workspaceFiles.some((f) => f.relPath === "Cargo.toml")
+    ? "cargo check --workspace"
+    : workspaceFiles.some((f) => f.relPath === "package.json")
+      ? "npm run build"
+      : "cargo check --workspace / npm run build";
 
   const activeArt = selectedArtifact ?? artifacts[0] ?? null;
   if ((activeArt?.id ?? null) !== lastArtifactId) {
@@ -408,7 +421,7 @@ export function BrainDrawer({
                 </button>
                 <button
                   type="button"
-                  onClick={onVerifyWorkspace}
+                  onClick={() => setConfirmVerifyOpen(true)}
                   disabled={verifyingWorkspace}
                   className="shrink-0 rounded-md border border-lane-build/60 bg-lane-build/10 px-2.5 py-1.5 text-[11.5px] font-medium text-lane-build hover:bg-lane-build/20 disabled:opacity-50"
                 >
@@ -421,6 +434,60 @@ export function BrainDrawer({
                       : "Build Check"}
                 </button>
               </div>
+              {confirmVerifyOpen && (
+                <div
+                  role="alertdialog"
+                  aria-modal="true"
+                  aria-label={
+                    lang === "tr"
+                      ? "Kod Çalıştırma Onayı"
+                      : "Confirm Build Script Execution"
+                  }
+                  className="shrink-0 space-y-2 border-b border-lane-plan/50 bg-lane-plan/10 p-3 text-[11.5px] leading-relaxed text-ink-primary"
+                >
+                  <div className="font-semibold text-lane-plan">
+                    {lang === "tr"
+                      ? "⚠ Kod Çalıştırma Onayı Gerekli"
+                      : "⚠ Code Execution Confirmation Required"}
+                  </div>
+                  <p className="text-ink-secondary">
+                    {lang === "tr"
+                      ? "Bu işlem aktif klasörde yerel derleme betiklerini (build.rs, proc-macro veya package.json scriptleri) kullanıcı yetkilerinizle çalıştırır; yapay zekânın yeni yazdığı kodlar da buna dahildir. Çalıştırmadan önce değişen dosyaları inceleyin."
+                      : "This executes local project build scripts (build.rs, proc-macros, or package.json scripts) with your user privileges, including code just written by an AI model. Review modified files before proceeding."}
+                  </p>
+                  <div className="rounded-md border border-subtle bg-input px-2.5 py-1.5 font-mono text-[11px] text-ink-secondary">
+                    <div>
+                      <span className="text-ink-muted">cwd:</span>{" "}
+                      {workspacePath || "(none)"}
+                    </div>
+                    <div>
+                      <span className="text-ink-muted">cmd:</span>{" "}
+                      {detectedVerifyCmd}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmVerifyOpen(false)}
+                      className="rounded-md border border-subtle bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary hover:border-strong hover:text-ink-primary"
+                    >
+                      {lang === "tr" ? "İptal" : "Cancel"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmVerifyOpen(false);
+                        void onVerifyWorkspace(true);
+                      }}
+                      className="rounded-md bg-lane-plan px-3 py-1 text-[11.5px] font-semibold text-canvas hover:opacity-90"
+                    >
+                      {lang === "tr"
+                        ? "Dosyaları İnceledim — Çalıştır"
+                        : "I Reviewed Files — Run"}
+                    </button>
+                  </div>
+                </div>
+              )}
               {verifyOutput && (
                 <pre className="max-h-40 shrink-0 overflow-auto border-b border-subtle bg-input p-2.5 font-mono text-[11px] leading-relaxed text-ink-secondary">
                   {verifyOutput}
