@@ -1,182 +1,145 @@
-# Muhammet Duhan Fındıkcı — Kişisel Portföy Mimari ve Uygulama Planı
+# PORTFOLIO LOCAL MANAGER — 100 Meslekli Evrensel Yerel Ajan Stüdyosu (macOS `.dmg` + EN/TR)
 
-> **Durum:** Onay Bekliyor — Bu plan onaylanmadan herhangi bir uygulama kodu yazılmayacaktır.
-> **Referans İlkeler:** `AGENTS.md`, `~/Dev/03-skills/impeccable` (editöryal tasarım zemini, tipografi, renk, yerleşim ve bilişsel yük kuralları) ve `~/Dev/03-skills/superpowers` (yapılandırılmış planlama ve kanıt tabanlı doğrulama).
-
-**Hedef:** İstanbul'da Yönetim Bilişim Sistemleri (YBS) okuyan Muhammet Duhan Fındıkcı için klişe AI şablonlarından tamamen uzak, editoryal, hızlı, erişilebilir ve Vercel üzerinde sıfır hata ile yayınlanabilir Türkçe kişisel portföy sitesi kurmak.
-
-**Mimari:** Next.js App Router (Server Components öncelikli, yalnızca vaka detayı aç/kapa ve e-posta kopyalama etkileşimleri için minimal Client Component'ler) + TypeScript + Tailwind CSS v4 (`@theme inline` ve OKLCH tasarım belirteçleri). Tüm portföy içerikleri, 4 haftalık proje sprinti verileri ve iletişim bağlantıları tek bir tiplenmiş veri katmanında (`src/data/portfolio.ts`) tutularak kod değiştirmeden kolay güncelleme sağlanır.
-
-**Teknoloji Yığını (Context7 ile doğrulandı):**
-- **Next.js 16 (App Router)** — `next.config.ts`, statik öncelikli render, Metadata API, `next/font/google` (mevcut yerel çalışma ortamı: Node `v26.15.1`, npm `11.21.3` — Next.js 16'nın minimum Node `20.9.0` gereksinimini fazlasıyla karşılar).
-- **React 19 + TypeScript 5+ (`strict: true`)**
-- **Tailwind CSS v4** — `@tailwindcss/postcss`, `postcss.config.mjs`, `@import "tailwindcss";` ve `@theme inline` ile CSS değişkeni eşlemesi (eski `tailwind.config.js` kullanılmaz).
-- **Sıfır gereksiz bağımlılık:** Harici ikon/animasyon kütüphanesi eklenmeden tutarlı `1.5px` çizgi kalınlıklı özel SVG ikonlar ve saf CSS geçişleri kullanılır.
+> **Durum:** Uygulama & Native macOS `.dmg` Paketleme Aşamasında
+> **Çalışma Dizini:** `/Users/duhan/Projeler/01-portfolio`
+> **GitHub Deposu:** `https://github.com/mduhanfindikci/portfolio`
+> **Platform:** Native Apple Silicon macOS `.dmg` uygulaması (Electron + gömülü Next.js standalone yerel sunucu) + Yerel Web
+> **Dil Desteği:** Tam İngilizce (`EN`, varsayılan) + Türkçe (`TR`) tek tıkla geçiş
+> **Tipografi:** `Plus Jakarta Sans` (yüksek okunabilirlikli modern macOS arayüzü) + `IBM Plex Mono` (canlı akış ve kod diff blokları)
 
 ---
 
-## Küresel Kısıtlar ve Tasarım İlkeleri
+## 1. Evrensel 5 Şerit Mimarisi (Mesleğe Göre Dinamik Uzmanlaşan)
 
-1. **Dil ve Karakter Bütünlüğü:** Tüm arayüz Türkçe (`lang="tr"`). Seçilen tüm fontlar `latin-ext` alt kümesiyle yüklenerek `ğ, ü, ş, ı, İ, ö, ç` karakterlerinde sistem fontuna düşme (fallback) engellenir.
-2. **Klişe AI Arayüz Yasağı (`AGENTS.md` & `impeccable/craft-floor`):**
-   - Mor/neon gradyanlar, koyu tema alışkanlığı, gradyan metin, dekoratif glassmorphism, sıfır ofsetli renkli parlama (glow) kullanılmaz.
-   - Her bölümün üstüne küçük büyük-harf kicker/eyebrow etiketi veya anlamsız `01 / 02 / 03` bölüm numarası konulmaz.
-   - Eşit boyutlu 3 sütunlu "ikon + başlık + metin" jenerik kart yığınları ve iç içe kartlar (nested cards) kullanılmaz.
-   - Tek kenarlı renkli şeritli kutular, dekoratif sahte grafik/metrik blokları ve emoji ikonlar kullanılmaz.
-   - Monospace font yalnızca gerçek teknik akış zincirleri (`E-posta → AI Sınıflandırma → CRM`), kullanıcı adları ve teknik etiketler için kullanılır.
-3. **Dürüst İçerik ve Gerçeklik İlkesi (`impeccable`):**
-   - Önümüzdeki 4 haftada canlıya alınacak 3 proje için sahte müşteri verisi veya uydurma yüzde metrikleri yazılmaz; sprint takvimi, çözülen problem, planlanan sistem mimarisi ve hedeflenen çıktı şeffaf biçimde sunulur.
-   - E-posta adresi (onayda iletilmezse) tek noktadan değiştirilebilir açık bir yer tutucu olarak işaretlenir; LinkedIn için kırık `#` bağlantısı yerine erişilebilir "Yakında eklenecek" bilgisi gösterilir.
-4. **Erişilebilirlik ve Kontrast:** Gövde metni ≥ 4.5:1, büyük metin ve kontroller ≥ 3:1 WCAG AA kontrast; klavye ile tam gezilebilirlik, görünür odak halkası (`:focus-visible`), `prefers-reduced-motion` desteği ve "İçeriğe atla" bağlantısı.
-5. **Doğrulama Kapısı (`AGENTS.md` Madde 5 & `superpowers`):** Her büyük adımdan sonra `npm run lint`, `npx tsc --noEmit`, `npm run build` çalıştırılır ve sayfa Chrome DevTools üzerinden gerçek tarayıcıda **masaüstü (`1440×900`)** ve **mobil (`390×844`)** boyutlarında görsel + konsol denetiminden geçirilir.
+| Şerit | Renk Token | Evrensel Rol | Mesleklere Göre Örnek Görevler |
+| :--- | :--- | :--- | :--- |
+| **`[PLAN]`** | `#E5A93C` (Kehribar) | Strateji, yapı, yol haritası | Mimari plan, video akış planı, ders müfredatı, tedavi/program çerçevesi, lojistik rota, kampanya takvimi |
+| **`[THINK]`** | `#58B4D1` (Çelik Camgöbeği) | Derin analiz, eleştiri, risk | Edge-case & güvenlik, karşı taraf/mevzuat eleştirisi, finansal risk, izleyici tutma analizi, darboğaz tespiti |
+| **`[BUILD]`** | `#4ADE80` (Fosfor Yeşili) | Somut çıktı üretimi (`CODE` dahil) | Kod & git diff, SQL/BI sorgusu, senaryo/altyazı, tasarım spec, sözleşme/dilekçe, finansal model, teknik şartname |
+| **`[VERIFY]`** | `#94D2BD` (Soğuk Nane) | Denetim, test, uyum, hakemlik | Unit/E2E test, kalite kontrol, hukuki uyum, SEO/editoryal denetim, Arena kazanan seçimi |
+| **`[VOICE]`** | `#F08C4B` (Analog Bakır) | Canlı ses sentezi & anlatım | Dublaj/seslendirme provası, podcast akışı, yönetici sesli brifingi, tartışma spikeri + canlı ASCII dalga |
 
 ---
 
-## 1. Seçilen Tasarım Yönü: "Editoryal Sistem Defteri"
+## 2. 10 Sektör × 100 Meslek Kataloğu (`PROFESSION MATRIX`)
 
-Hedef kitle (işletme sahipleri, operasyon liderleri, teknik işe alımcılar ve girişimciler) bu portföyü çoğunlukla gündüz çalışma saatlerinde masaüstünde veya mobilde inceleyecektir. Görsel dünya, karanlık "developer template" klişesi yerine **sıcak arşiv kağıdı üzerine yüksek kontrastlı mürekkep tipografi ve mimari çizgi disiplini** üzerine kuruludur.
+Kullanıcı üst bardan veya `⌘K` / **[MESLEK SEÇ (G)]** kataloğundan **10 sektör ve 100 meslekten** herhangi birini seçebilir (hatta farklı mesleklerden ajanları **aynı sürüde** karıştırabilir — ör. *Avukat + Finans Analisti + Yazılım Geliştirici + Seslendirmen*):
 
-### Renk Paleti (OKLCH — Yüksek Kontrast, Sıcak Gündüz Zemini)
+1. **Yazılım ve Teknoloji (10):** Yazılım geliştirici, Mobil uygulama geliştirici, Web geliştirici, Oyun geliştirici, AI otomasyon uzmanı, Makine öğrenmesi mühendisi, Siber güvenlik uzmanı, DevOps mühendisi, Yazılım test uzmanı, BT destek uzmanı
+2. **Veri ve Yönetim Bilişimi (10):** Veri analisti, Veri bilimci, Veri mühendisi, İş zekâsı uzmanı, Veritabanı yöneticisi, Sistem analisti, ERP danışmanı, CRM uzmanı, İş analisti, Veri etiketleme uzmanı
+3. **Video, Ses ve Medya (10):** Video editörü, YouTuber, Dublaj sanatçısı, Seslendirmen, Podcast yapımcısı, Animatör, Görsel efekt uzmanı, Fotoğrafçı, Müzik prodüktörü, Altyazı uzmanı
+4. **Tasarım (10):** Grafik tasarımcı, UI/UX tasarımcı, İllüstratör, Ürün tasarımcısı, İç mimar, Mimar, Moda tasarımcısı, Endüstriyel tasarımcı, 3D modelleme uzmanı, Sanat yönetmeni
+5. **Yazı ve Dil (10):** Metin yazarı, İçerik yazarı, Çevirmen, Editör, Gazeteci, Senarist, Yazar, Teknik yazar, SEO uzmanı, Halkla ilişkiler uzmanı
+6. **Pazarlama ve Satış (10):** Dijital pazarlama uzmanı, Sosyal medya yöneticisi, Reklam uzmanı, Marka yöneticisi, Pazar araştırmacısı, E-ticaret uzmanı, Satış temsilcisi, Müşteri hizmetleri temsilcisi, Emlak danışmanı, Etkinlik planlamacısı
+7. **Finans ve İş (10):** Muhasebeci, Finans analisti, Bankacı, Sigortacı, Denetçi, Vergi danışmanı, İnsan kaynakları uzmanı, Proje yöneticisi, Yönetim danışmanı, Girişimci
+8. **Eğitim ve Hukuk (10):** Öğretmen, Akademisyen, Özel ders eğitmeni, Eğitim içeriği tasarımcısı, Rehber öğretmen, Kütüphaneci, Avukat, Hukuk asistanı, Patent uzmanı, Uyum uzmanı
+9. **Sağlık ve Bilim (10):** Doktor, Radyolog, Hemşire, Eczacı, Diş hekimi, Diyetisyen, Psikolog, Fizyoterapist, Biyoteknoloji araştırmacısı, Tıbbi sekreter *(karar-destek, literatür, eğitim ve dokümantasyon odaklı)*
+10. **Sanayi, Lojistik ve Diğer (10):** Makine mühendisi, İnşaat mühendisi, Elektrik-elektronik mühendisi, Endüstri mühendisi, Lojistik uzmanı, Tedarik zinciri uzmanı, Kalite kontrol uzmanı, Çiftçi / tarım teknikeri, Pilot, Turizm danışmanı
 
-| Rol | Token | OKLCH | Yaklaşık Hex | Kullanım |
-|---|---|---|---|---|
-| Ana Zemin | `--color-paper` | `oklch(0.975 0.008 85)` | `#F7F5F0` | Sayfa ana arka planı (sıcak kırık beyaz) |
-| İkincil Yüzey | `--color-linen` | `oklch(0.946 0.011 84)` | `#EFECE4` | Odak fişi, açık vaka detayı ve teknik akış şeridi |
-| Ana Mürekkep | `--color-ink` | `oklch(0.205 0.012 60)` | `#1C1917` | Başlıklar, ana metin, birincil buton (~15.5:1 kontrast) |
-| İkincil Mürekkep | `--color-ink-muted` | `oklch(0.455 0.014 60)` | `#5C5650` | Açıklamalar, alt metin, metadata (~6.7:1 kontrast) |
-| İnce Çizgi | `--color-rule` | `oklch(0.865 0.012 80)` | `#DDD7CC` | Bölüm ve satır ayırıcı `1px` mimari çizgiler |
-| Vurgu (Yanık Kiremit) | `--color-accent` | `oklch(0.515 0.145 34)` | `#B54122` | Aktif link alt çizgisi, odak halkası, etkileşimli vurgu (~5.3:1 kontrast) |
-| Durum: Tasarım & Akış | `--color-status-active` | `oklch(0.44 0.085 155)` | `#245B43` | Hafta 1–2 etiketi (yumuşak adaçayı zemin üzerinde) |
-| Durum: Prototip | `--color-status-proto` | `oklch(0.48 0.115 68)` | `#7A5010` | Hafta 2–3 etiketi (sıcak parşömen zemin üzerinde) |
-| Durum: Laboratuvar | `--color-status-lab` | `oklch(0.44 0.095 245)` | `#2A5282` | Hafta 3–4 etiketi (açık arduvaz zemin üzerinde) |
-
-- **Tarayıcı yüzeyi uyumu:** `::selection` (kiremit tonlu sıcak seçim), `caret-color`, ince özel scrollbar, `text-underline-offset: 4px`, `tabular-nums`.
-- **Derinlik kuralı:** Çift yükseltme (hem `1px` kenarlık hem geniş gölge) kullanılmaz; yapısal ayrım temiz `1px` çizgiler ve yüzey tonu geçişleriyle kurulur.
-
-### Tipografi Sistemi (`next/font/google`, `latin` + `latin-ext`)
-
-- **Display / Başlıklar:** `Newsreader` (değişken optik boyutlu editoryal serif, normal + italik; ağırlık `400, 500, 600`).
-  - H1: `clamp(2.35rem, 5vw, 4.1rem)`, `line-height: 1.07`, `letter-spacing: -0.025em`, `text-wrap: balance`.
-  - Bölüm H2: `clamp(1.75rem, 3vw, 2.5rem)`, `line-height: 1.15`, `letter-spacing: -0.02em`, `text-wrap: balance`.
-- **Gövde & Arayüz:** `IBM Plex Sans` (ağırlık `400, 500, 600`).
-  - Gövde: `1rem`–`1.0625rem` (`16px`–`17px`), `line-height: 1.65`, okuma genişliği `max-w-[62ch]`, `text-wrap: pretty`.
-- **Teknik Akış & Metadata:** `IBM Plex Mono` (ağırlık `400, 500`).
-  - Yalnızca otomasyon akış zincirleri (`Webhook → LLM → CRM`), GitHub kullanıcı adı ve sprint takvim etiketleri için.
-
-### Yerleşim ve Bölüm Mimarisi (Monotonluğu Kıran Editoryal Ritim)
-
-Maksimum içerik genişliği `max-w-6xl` (`1152px`), kenar boşlukları mobilde `px-5`, masaüstünde `px-10`.
-
-1. **Üst Gezinme (`Header`)**: Tek satır ince `1px` alt çizgili sabit başlık. Solda sade isim imzası (`Muhammet Duhan Fındıkcı`), sağda 4 net bağlantı (`Neler İnşa Ediyorum`, `Laboratuvar`, `Hakkımda`, `İletişim`). Mobilde taşmayan temiz menü aç/kapa düğmesi.
-2. **Bölüm 1 — Hero (Asimetrik 12 Sütunlu Editoryal Üst Alan)**:
-   - **Sol (8 sütun):** Doğrudan H1 değer önerisi → altında tam unvan (`Yönetim Bilişim Sistemleri Öğrencisi | AI İş Otomasyonu & Ürün Geliştirici`) → 2 cümlelik odak özeti → 2 net eylem butonu (`İletişime Geç` birincil koyu mürekkep + `GitHub` ikincil çizgili buton).
-   - **Sağ (4 sütun):** `#EFECE4` zeminli sade "Çalışma Fişi" (Konum: İstanbul, Odak: n8n · AI Ajanlar · Web, Aktif Sprint: 4 Haftalık Laboratuvar, GitHub: `@mduhanfindikci`).
-3. **Bölüm 2 — "Neler İnşa Ediyorum?" (Sol Yapışkan Başlık + Sağda 3 Yatay Çizgili Yetkinlik Bloğu)**:
-   - Jenerik 3 kutu yan yana yerine 4/8 asimetrik kolon düzeni.
-   - Solda bölüm başlığı ve kısa çerçeve; sağda birbirinden `1px` çizgiyle ayrılan 3 net yetkinlik bloğu (**İş Otomasyonu**, **AI Ajan Akışları**, **Web & Prototipleme**) ve her birinin altında sade araç kapsamı.
-4. **Bölüm 3 — Seçilmiş Projeler / Laboratuvar (3 Geniş Vaka Dosyası + Satır İçi Açılır Vaka Detayı)**:
-   - Modal kullanmadan, `impeccable` "progressive disclosure" ilkesine uygun etkileşimli vaka dosyaları:
-     1. **Akıllı Gelen Kutusu & CRM Otomasyonu** (`Hafta 1–2 · Tasarım & Akış`)
-     2. **Otomatik Teklif & Pazarlama Ajanı** (`Hafta 2–3 · Prototip`)
-     3. **Kod Tabanlı Video & Web Deneyleri** (`Hafta 3–4 · Laboratuvar`)
-   - Her proje bloğunda: Başlık, durum etiketi, kısa özet, tek satır monospace otomasyon akışı ve `Vaka Detayını İncele` ile akıcı şekilde genişleyen **Vaka Detayı Alanı** (Çözülen Problem, Sistem Mimarisi, Hedeflenen Çıktı, Araç Yığını ve canlıya alındığında eklenecek Demo/Repo yuvası). İlk proje varsayılan olarak açık gelir ki ziyaretçi vaka derinliğini tek bakışta görsün; tümü tıklama ve klavye ile açılıp kapanabilir.
-   - **Tek imzalı hareket:** Vaka detayı satır içi açılışında üstel ease-out (`cubic-bezier(0.16, 1, 0.3, 1)`) ile pürüzsüz `grid-template-rows` geçişi (`prefers-reduced-motion` uyumlu). Bölümlere rastgele scroll fade-up animasyonu eklenmez.
-5. **Bölüm 4 — Hakkımda & YBS Yaklaşımı (7/5 Editoryal Metin + 3 Çalışma İlkesi)**:
-   - Solda İstanbul'da YBS okumanın getirdiği **işletme + yazılım köprüsü** yaklaşımı (`62ch` ölçülü temiz paragraflar).
-   - Sağda 3 kısa YBS mühendislik ilkesi (*Önce Süreç, Sonra Araç*, *İzlenebilir Otomasyon*, *Hızlı Ürünleştirme*).
-6. **Bölüm 5 — İletişim & Alt Bilgi (`Footer`)**:
-   - Üç temiz iletişim satırı:
-     - **GitHub:** `github.com/mduhanfindikci` (yeni sekmede açılan güvenli link)
-     - **E-posta:** Doğrudan `mailto:` linki + tek tıkla kopyalama butonu ve `aria-live="polite"` kopyalandı bildirimi
-     - **LinkedIn:** `Yakında eklenecek` şeffaf durum satırı (`portfolio.ts` içine URL eklendiğinde otomatik aktif bağlantıya dönüşecek tasarım)
-   - Alt bilgi: Minimal telif ve İstanbul imzası + yukarı dön bağlantısı.
+**Meslek Seçildiğinde Ne Olur?**
+- O mesleğe özel **3–5 hazır mikro-ajan** (sistem yönergeleri, şerit rolleri ve otomatik `PIPE` bağlantılarıyla) anında kurulur.
+- O mesleğe uygun **hazır görev komutları** ve **çıktı şablonları** (kod diff, senaryo, tablo, sözleşme, analiz raporu, sesli brifing) yüklenir.
+- Kullanıcı dilerse farklı sektörlerden ajanları tek tıkla aynı çalışma alanına ekleyip **çapraz-meslek sürüsü** kurabilir.
 
 ---
 
-## 2. Kurulacak Dosya Yapısı
+## 2.5 Tek Kalem Çıkış Reçeteleri (`One-Shot Studio Swarm Playbooks`)
+
+Her reçete; önceden tanımlı departman mikro-ajanlarını, otomatik `PIPE / RELAY` kablolarını, `MAX_HOPS` devre kesicisini ve sonunda **`GENEL ÇIKTI`** havuzunda birleşen tek kalem nihai çıktıyı (+ canlı `[VOICE]` brifingini) tek tıkla ayağa kaldırır:
+
+| # | Reçete Adı | Mod | Ajan Kadrosu (`PLAN · THINK · BUILD · VERIFY · VOICE`) | Otomatik `PIPE` Akışı & Tek Kalem Çıktı |
+| :--- | :--- | :--- | :--- | :--- |
+| **01** | **Oyun Stüdyosu Sürüsü (Flagship)** | `RELAY` | `Game Director & Level` (`PLAN`) · `Systems & Economy Critic` (`THINK`) · `Gameplay Coder` (`BUILD`) · `Narrative & Art Dir.` (`BUILD`) · `QA Lead` (`VERIFY`) · `Dublaj / Spiker` (`VOICE`) | `PLAN → [THINK, BUILD×2] → THINK⇄BUILD → VERIFY → VOICE → GENEL ÇIKTI` — GDD, ekonomi dengesi, mekanik kodu, hikâye/sanat brief'i, QA planı & sesli sunum |
+| **02** | **Yazılım & Teknoloji: Fullstack + Güvenlik** | `PIPELINE` | `Sistem Mimarı` (`PLAN`) · `Siber Güvenlik & Edge Critic` (`THINK`) · `UI + API Geliştirici` (`BUILD`) · `Test & DevOps Gate` (`VERIFY`) · `Özet Spiker` (`VOICE`) | `PLAN → THINK → BUILD(Worktree) → VERIFY → VOICE` — Mimari, güvenlik raporu, unified git diff, test sonucu |
+| **03** | **Veri & YBS: Analitik & ERP/BI Masası** | `PARALLEL` | `Veri Mimarı / İş Analisti` (`PLAN`) · `İstatistik & Kalite Kritiği` (`THINK`) · `SQL / Pipeline / BI Uzmanı` (`BUILD`) · `Veri Yönetişimi` (`VERIFY`) · `Yönetici Brifingi` (`VOICE`) | `PLAN → [THINK, BUILD] → VERIFY → VOICE` — Veri modeli, SQL/KPI tablosu, anomali raporu, yönetici özeti |
+| **04** | **Video, Ses & Medya: Prodüksiyon Stüdyosu** | `PIPELINE` | `İçerik Yönetmeni` (`PLAN`) · `İzleyici Tutma & Tempo Kritiği` (`THINK`) · `Senarist & Altyazı Uzmanı` (`BUILD`) · `Kurgu / VFX / SFX Listesi` (`VERIFY`) · `Canlı Dublaj & Seslendirmen` (`VOICE`) | `PLAN → THINK → BUILD → VERIFY → VOICE` — Video/podcast senaryosu, zaman kodlu çekim & VFX listesi, canlı sesli prova |
+| **05** | **Tasarım: Kreatif & Mimari Stüdyo** | `PARALLEL` | `Sanat Yönetmeni / Mimar` (`PLAN`) · `UX, Ergonomi & Estetik Kritiği` (`THINK`) · `Tasarım Sistemi / 3D Spec` (`BUILD`) · `Erişilebilirlik & Üretim Kontrol` (`VERIFY`) · `Konsept Anlatıcı` (`VOICE`) | `PLAN → [THINK, BUILD] → VERIFY → VOICE` — Tasarım brief'i, renk/tipografi/ölçü spec, üretim kontrol listesi |
+| **06** | **Yazı & Dil: Yayın Evi & SEO Odası** | `RELAY` | `Baş Editör & Stratejist` (`PLAN`) · `Ton, Doğruluk & SEO Kritiği` (`THINK`) · `Metin / Senaryo / Teknik Yazar` (`BUILD`) · `Redaksiyon & Çeviri Kontrol` (`VERIFY`) · `Sesli Okuma Provası` (`VOICE`) | `PLAN → BUILD ⇄ THINK → VERIFY → VOICE` — Yayına hazır makale/senaryo/kitap bölümü, SEO haritası, redaksiyon raporu |
+| **07** | **Pazarlama & Satış: Büyüme Savaş Odası** | `PARALLEL` | `Marka & Pazar Araştırmacısı` (`PLAN`) · `Müşteri İtirazı & ROAS Kritiği` (`THINK`) · `Reklam, Sosyal & Satış Metni` (`BUILD`) · `Dönüşüm & Bütçe Doğrulama` (`VERIFY`) · `Reklam / Pitch Sesi` (`VOICE`) | `PLAN → [THINK, BUILD] → VERIFY → VOICE` — Kampanya stratejisi, reklam kreatifleri, satış senaryosu, bütçe dağılımı |
+| **08** | **Finans & İş: Yatırım & Strateji Masası** | `PIPELINE` | `Finans Analisti & PM` (`PLAN`) · `Risk, Denetçi & Vergi Kritiği` (`THINK`) · `Finansal Model & İş Planı` (`BUILD`) · `Mevzuat & Nakit Akışı Kontrol` (`VERIFY`) · `Yönetim Kurulu Özeti` (`VOICE`) | `PLAN → THINK → BUILD → VERIFY → VOICE` — 3 senaryolu finansal tablo, risk matrisi, yatırım özeti |
+| **09** | **Eğitim & Hukuk: Hukuk Bürosu Sürüsü** | `RELAY` | `Mevzuat & İçtihat Planlayıcı` (`PLAN`) · `Karşı Taraf Avukatı (Şeytanın Av.)` (`THINK`) · `Sözleşme / Dilekçe Taslağı` (`BUILD`) · `Uyum & Patent Denetçisi` (`VERIFY`) · `Duruşma / Müvekkil Özeti` (`VOICE`) | `PLAN → BUILD ⇄ THINK → VERIFY → VOICE` — Hukuki analiz, madde bazlı taslak, risk & uyum listesi |
+| **10** | **Eğitim & Hukuk: Akademi & Müfredat** | `PIPELINE` | `Müfredat Tasarımcısı` (`PLAN`) · `Pedagoji & Seviye Kritiği` (`THINK`) · `Ders İçeriği & Sınav Üretici` (`BUILD`) · `Ölçme & Kaynak Doğrulama` (`VERIFY`) · `Eğitmen Anlatımı` (`VOICE`) | `PLAN → THINK → BUILD → VERIFY → VOICE` — Haftalık ders planı, interaktif anlatım, soru bankası & sesli özet |
+| **11** | **Sağlık & Bilim: Araştırma & Dokümantasyon** | `PIPELINE` | `Literatür & Vaka Yapılandırıcı` (`PLAN`) · `Kanıt & Etkileşim/Risk Analisti` (`THINK`) · `Bilimsel Özet / Program Taslağı` (`BUILD`) · `Etik & Güvenlik Kontrolü` (`VERIFY`) · `Sesli Brifing` (`VOICE`) | `PLAN → THINK → BUILD → VERIFY → VOICE` — Kaynaklı literatür özeti, yapılandırılmış bilgilendirme & kontrol listesi *(karar-destek)* |
+| **12** | **Sanayi & Lojistik: Operasyon & Saha** | `PARALLEL` | `Mühendislik / Rota Planlayıcı` (`PLAN`) · `Darboğaz, Maliyet & İSG Kritiği` (`THINK`) · `Teknik Şartname & Çizelge` (`BUILD`) · `Kalite Kontrol & Standart` (`VERIFY`) · `Saha Brifingi` (`VOICE`) | `PLAN → [THINK, BUILD] → VERIFY → VOICE` — Operasyon/üretim/tarım/uçuş çizelgesi, maliyet & kalite raporu |
+| **13** | **Çapraz Sektör: "Tek Kişilik Dev Şirket"** | `RELAY` | `Ürün & İş Stratejisti` (`PLAN`) · `Avukat + Finans Kritiği` (`THINK`) · `Yazılım + Pazarlama Üreticisi` (`BUILD`) · `QA & Uyum Kapısı` (`VERIFY`) · `Yatırımcı Pitch Spikeri` (`VOICE`) | `PLAN → [THINK, BUILD] → RELAY → VERIFY → VOICE` — Fikirden ürüne, hukuktan pazarlamaya eksiksiz lansman paketi |
+
+---
+
+## 3. Çekirdek Mühendislik Mekanikleri
+
+### 3.1 Canlı Çıktı Borulama & Tartışma Döngüsü (`Live Pipe & Relay Engine`)
+- **Zarf Protokolü (`PipeEnvelope`):** `{ id, fromAgentId, fromLane, toAgentId, payload, hopCount, maxHops, timestamp }`
+- **Tek Tıkla Yönlendir (`[PIPE TO ▸]`):** Her ajan panelinde canlı yönlendirme menüsü — bir ajanın çıktısını anında başka bir ajana veya `GENEL ÇIKTI` + `[VOICE]` şeridine gönder.
+- **Deli Mod / Tartışma Döngüsü (`RELAY`):** Ajanlar birbirine pas atarak çıktıyı iteratif geliştirir (`MAX_HOPS: 6` devre kesiciyle güvenli).
+
+### 3.2 Çift Yönlü `GENEL ÇIKTI` (`Master Output Bus`)
+- Her ajanın çıktısı numaralı bloklar (`#01`, `#02`, `#03`...) halinde tek ortak akışta toplanır.
+- Her bloğun üzerinde anlık aksiyonlar: `[→ PLAN]`, `[→ THINK]`, `[→ BUILD]`, `[→ VERIFY]`, `[🔊 SESLENDİR]`, `[⑂ YENİ AJAN]`, `[.MD DIŞA AKTAR]`.
+
+### 3.3 Sıfır-API-Key Ses Motoru (`VoiceScheduler` + `Web Audio SFX`)
+- Öncelikli FIFO kuyruk (`ALERT > DEBATE > SUMMARY`) ile çakışmasız sesli anlatım.
+- Tarayıcıda yerleşik `window.speechSynthesis` (Türkçe/İngilizce ses, hız ayarı, `onboundary` ile senkron ASCII ses dalgası `▂▄▆█▇▅▃`) + yerelde isteğe bağlı macOS `say` + `Web Audio API` taktil terminal sesleri.
+
+### 3.4 4 Komuta Görünümü (`F1`–`F4`)
+1. **`[F1] MATRIX`:** Dinamik `tmux` bölünmüş paralel terminal panelleri + canlı `[VOICE]` şeridi + genişletilebilir **`GENEL ÇIKTI`**.
+2. **`[F2] PATCHBAY`:** Etkileşimli modüler sinyal kablo haritası (tıklayarak ajanlar arası `PIPE` / `RELAY` bağlama).
+3. **`[F3] ARTIFACT & DIFF`:** Evrensel çıktı inceleme ve `ARENA` yan yana karşılaştırma odası (yazılımda `git diff`, diğer mesleklerde yapılandırılmış belge/senaryo/tablo karşılaştırma ve `[ONAYLA / BİRLEŞTİR]`).
+4. **`[F4] TIMELINE`:** Gerçek zamanlı Gantt izleme + ses/pipe olay çizelgesi.
+
+### 3.5 Çift Adaptör (`LocalRuntimeAdapter` + `CloudDemoAdapter`)
+- `localhost`'ta gerçek yerel CLI ajanları (`claude`, `codex`, `gemini`, `aider`, `opencode`), `Ollama`, `LM Studio` ve macOS `say` çalışır.
+- Vercel'de (`github.com/mduhanfindikci/portfolio`) otomatik olarak tüm 100 mesleği, paralel akışı, canlı borulamayı, `GENEL ÇIKTI` fırlatmayı ve gerçek tarayıcı ses sentezini çalıştıran etkileşimli `DemoEngine` devreye girer.
+
+---
+
+## 4. Dosya Mimarisi (`/Users/duhan/Projeler/01-portfolio`)
 
 ```text
-/Users/duhan/Dev/01-portfolio/
-├── AGENTS.md                         # Mevcut proje kuralları (dokunulmaz)
-├── PLAN.md                           # Bu mimari ve uygulama planı
-├── next.config.ts                    # Next.js 16 TypeScript yapılandırması
-├── postcss.config.mjs                # @tailwindcss/postcss v4 yapılandırması
-├── tsconfig.json                     # strict TypeScript + @/* alias
-├── package.json                      # Minimal bağımlılıklar ve scriptler
-├── eslint.config.mjs                 # Next.js ESLint yapılandırması
-└── src/
-    ├── app/
-    │   ├── globals.css               # @import "tailwindcss", @theme inline, OKLCH tokenler, tarayıcı yüzey stilleri
-    │   ├── layout.tsx                # Newsreader + IBM Plex Sans + IBM Plex Mono, lang="tr", SEO Metadata
-    │   └── page.tsx                  # Ana sayfa kompozisyonu (Server Component)
-    ├── data/
-    │   └── portfolio.ts              # Tüm tiplenmiş Türkçe içerik, 3 yetkinlik, 3 proje vakası, YBS ilkeleri, iletişim
-    └── components/
-        ├── icons.tsx                 # Minimal 1.5px stroke SVG ikonlar (harici ikon paketi yok)
-        ├── site-header.tsx           # Masaüstü + erişilebilir mobil gezinme çubuğu (Client Component — yalnızca mobil menü state'i)
-        ├── hero-section.tsx          # Asimetrik Hero + Çalışma Fişi
-        ├── capabilities-section.tsx  # "Neler İnşa Ediyorum?" 3 yetkinlik bloğu
-        ├── projects-section.tsx      # "Seçilmiş Projeler / Laboratuvar" kapsayıcı
-        ├── project-case-card.tsx     # Durum etiketi + açılır Vaka Detayı bileşeni (Client Component)
-        ├── about-section.tsx         # "Hakkımda & YBS Yaklaşımı"
-        └── contact-section.tsx       # İletişim satırları + e-posta kopyalama (Client Component) + Footer
+src/
+├── app/
+│   ├── layout.tsx                      # JetBrains Mono + IBM Plex Sans (latin-ext), 100dvh kabuk
+│   ├── globals.css                     # Karbon terminal token'ları, 1px hairline, ASCII animasyon
+│   ├── page.tsx                        # PORTFOLIO LOCAL MANAGER ana uygulaması
+│   └── api/
+│       ├── runtime/discover/route.ts   # Yerel CLI + Ollama + LM Studio keşfi
+│       ├── audio/speak/route.ts        # Yerel macOS `say` desteği
+│       └── sessions/
+│           ├── route.ts
+│           └── [id]/
+│               ├── stream/route.ts     # Çoklu ajan + pipe + master bus SSE akışı
+│               └── control/route.ts    # pause, kill, stdin, pipe_output, broadcast
+├── lib/
+│   ├── professions/
+│   │   └── catalog.ts                  # 10 sektör × 100 meslek tam kataloğu + otomatik sürü reçeteleri
+│   ├── engine/
+│   │   ├── types.ts                    # Runtime, MicroAgent, Lane, PipeEnvelope, MasterBlock, Profession
+│   │   ├── discovery.ts                # Yerel CLI & LLM keşfi
+│   │   ├── supervisor.ts               # Paralel süreç + pipe + hop-limit devre kesici
+│   │   └── demo-engine.ts              # 10 sektör/100 mesleğe uyarlanan canlı paralel + relay motoru
+│   └── audio/
+│       └── synth.ts                    # VoiceScheduler (Web Speech API) + Web Audio SFX
+└── components/
+    ├── top-telemetry-bar.tsx           # Marka, aktif meslek rozeti, F1-F4, CPU/VRAM bar, [SES], [KILL ALL]
+    ├── left-agent-rail.tsx             # Yerel ajanlar, aktif mikro-ajanlar, 100 Meslek seçici, [+ UFAK AJAN]
+    ├── profession-picker-modal.tsx     # [G] 10 Sektör × 100 Meslek hızlı arama ve sürü kurma matrisi
+    ├── command-bar.tsx                 # $ görev > girişi, PARALLEL/PIPELINE/ARENA/RELAY, HOP, [RUN ⏎]
+    ├── viewport-matrix.tsx             # [F1] Çoklu terminal ızgarası + Voice Monitor + GENEL ÇIKTI
+    ├── terminal-pane.tsx               # Tekil panel: header, stream, [PIPE TO ▸], [+ GENEL], [🔊], > stdin
+    ├── voice-monitor-bar.tsx           # Canlı [VOICE] şeridi + ASCII dalga + ses/hız/skip kontrolü
+    ├── master-output-bus.tsx           # GENEL ÇIKTI: tüm ajanların ortak havuzu + bloğu başka ajana fırlat
+    ├── viewport-patchbay.tsx           # [F2] İnteraktif kablolu Patchbay sinyal haritası
+    ├── viewport-artifact-room.tsx      # [F3] Evrensel Artifact / Diff & Arena Karşılaştırma Odası
+    ├── viewport-timeline.tsx           # [F4] Gerçek zamanlı Gantt izleme çizelgesi
+    ├── micro-agent-forge.tsx           # TOML tarzı yeni ufak ajan oluşturucu (çapraz meslek destekli)
+    ├── command-palette.tsx             # ⌘K hızlı komut, meslek değiştirme & pipe paleti
+    └── keybind-footer.tsx              # Alt klavye kısayolları ve SSE/Audio durumu
 ```
 
 ---
 
-## İnceleme Odağı (Edge Cases & Risk Önleme)
+## 5. Uygulama Fazları
 
-Aşağıdaki 5 gerçek kullanım senaryosu uygulama ve Chrome DevTools doğrulaması sırasında özellikle test edilecektir:
-
-1. **Türkçe karakter ve font yüklenmesi:** `Newsreader`, `IBM Plex Sans`, `IBM Plex Mono` fontlarında `ğ, ü, ş, ı, İ, ö, ç` harflerinin harmanlanmadan tek ailede ve keskin biçimde çizilmesi.
-2. **Dar mobil ekranlarda (`390px`) yatay taşma olmaması:** Uzun Türkçe proje başlıkları, monospace otomasyon akış zincirleri ve e-posta adresinin `scrollWidth > clientWidth` taşması yaratmadan doğal sarmalanması.
-3. **Klavye ve ekran okuyucu erişilebilirliği:** `Tab` sırasının görsel akışla eşleşmesi, "İçeriğe atla" linkinin çalışması, vaka detayı düğmelerinin `aria-expanded` / `aria-controls` nitelikleri ve e-posta kopyalama geri bildiriminin `aria-live="polite"` ile duyurulması.
-4. **LinkedIn ve E-posta yer tutucu güvenliği:** LinkedIn bağlantısı henüz tanımlı değilken ölü `href="#"` veya 404 linki üretilmemesi; URL eklendiğinde tek alan güncellemesiyle otomatik tıklanabilir bağlantıya dönmesi.
-5. **Vercel üretime hazır sıfır hata derlemesi:** `npm run lint`, `npx tsc --noEmit` ve `npm run build` komutlarının uyarısız ve `exit 0` ile tamamlanması; statik prerender doğrulanması.
-
----
-
-## 3. Adım Adım Uygulama Planı
-
-### Görev 1: Proje İskeleti, Tailwind CSS v4 ve Tasarım Belirteçleri
-**Dosyalar:** `package.json`, `next.config.ts`, `postcss.config.mjs`, `tsconfig.json`, `eslint.config.mjs`, `src/app/globals.css`, `src/app/layout.tsx`
-- [ ] **Adım 1:** Mevcut klasörde (`AGENTS.md` ve `PLAN.md` korunarak) Next.js 16 (App Router) + TypeScript + Tailwind CSS v4 + ESLint kurulumunu gerçekleştir (`--src-dir`, `@/*` import alias).
-- [ ] **Adım 2:** `src/app/layout.tsx` içinde `Newsreader`, `IBM_Plex_Sans` ve `IBM_Plex_Mono` fontlarını `latin` ve `latin-ext` alt kümeleriyle yapılandır, `lang="tr"` ve Türkçe SEO / Open Graph `metadata` nesnesini ekle.
-- [ ] **Adım 3:** `src/app/globals.css` içinde `@import "tailwindcss";`, `@theme inline` font/renk eşlemeleri, OKLCH renk belirteçleri, `::selection`, odak halkası, `prefers-reduced-motion` ve tipografi yardımcı kurallarını tanımla.
-- [ ] **Adım 4:** `npx tsc --noEmit && npm run build` çalıştırıp temel kurulumun temiz derlendiğini doğrula.
-
-### Görev 2: Tiplenmiş İçerik Katmanı ve İkon Primitifleri
-**Dosyalar:** `src/data/portfolio.ts`, `src/components/icons.tsx`
-- [ ] **Adım 1:** `PortfolioData`, `CapabilityItem`, `ProjectCase` (durum türü, sprint haftası, akış adımları, problem, mimari, beklenen çıktı, araçlar, opsiyonel repo/demo URL) ve `ContactLinks` TypeScript arayüzlerini tanımla.
-- [ ] **Adım 2:** Muhammet Duhan Fındıkcı için tüm Türkçe içerikleri (Hero konumlandırma, 3 yetkinlik bloğu, 4 haftalık sprintteki 3 proje ve vaka detayları, YBS yaklaşımı ve ilkeler, iletişim bilgileri) dürüst ve net bir üslupla `src/data/portfolio.ts` içine yaz.
-- [ ] **Adım 3:** `src/components/icons.tsx` içinde yalnızca gerekli minimal SVG ikonları (dış bağlantı oku, GitHub, e-posta, kopyala/onay, açılır ok, mobil menü) tutarlı `1.5px` stroke ile oluştur.
-- [ ] **Adım 4:** `npx tsc --noEmit` ile tip doğruluğunu kontrol et.
-
-### Görev 3: Üst Gezinme, Hero ve "Neler İnşa Ediyorum?" Bölümleri
-**Dosyalar:** `src/components/site-header.tsx`, `src/components/hero-section.tsx`, `src/components/capabilities-section.tsx`, `src/app/page.tsx`
-- [ ] **Adım 1:** Erişilebilir "İçeriğe atla" bağlantısı ve sade masaüstü/mobil gezinme barını (`site-header.tsx`) geliştir.
-- [ ] **Adım 2:** Asimetrik 12 sütunlu Hero (`hero-section.tsx`) ve sağdaki editoryal "Çalışma Fişi" bloğunu oluştur; GitHub (`https://github.com/mduhanfindikci`) ve İletişim CTA'larını bağla.
-- [ ] **Adım 3:** 4/8 split düzenli "Neler İnşa Ediyorum?" bölümünü (`capabilities-section.tsx`) 3 çizgili yetkinlik bloğu ile oluştur.
-- [ ] **Adım 4:** İlk 2 bölümü `src/app/page.tsx` içinde birleştir, geliştirme sunucusunu başlat ve **Chrome DevTools** ile masaüstü (`1440×900`) + mobil (`390×844`) ilk görünümü, fontları ve boşluk ritmini doğrula.
-
-### Görev 4: Seçilmiş Projeler / Laboratuvar, Hakkımda & YBS ve İletişim Bölümleri
-**Dosyalar:** `src/components/project-case-card.tsx`, `src/components/projects-section.tsx`, `src/components/about-section.tsx`, `src/components/contact-section.tsx`, `src/app/page.tsx`
-- [ ] **Adım 1:** Durum etiketi, monospace akış hattı ve pürüzsüz açılır **Vaka Detayı Alanı** (Problem, Sistem Mimarisi, Hedeflenen Çıktı, Araçlar) içeren `project-case-card.tsx` ve `projects-section.tsx` bileşenlerini yaz.
-- [ ] **Adım 2:** İşletme + yazılım köprüsünü vurgulayan `about-section.tsx` (7/5 metin + 3 YBS ilkesi) bileşenini yaz.
-- [ ] **Adım 3:** GitHub, kopyalanabilir E-posta (`aria-live` geri bildirimli) ve şeffaf "Yakında eklenecek" LinkedIn satırını içeren `contact-section.tsx` ile minimal Footer'ı yaz.
-- [ ] **Adım 4:** Tüm 5 bölümü `src/app/page.tsx` üzerinde birleştir.
-
-### Görev 5: Tam Tarayıcı Denetimi, Üretim Derlemesi ve Final Cilalama
-**Dosyalar:** Gerekli ince ayarlar (yalnızca denetim bulgularına dayalı)
-- [ ] **Adım 1:** **Chrome DevTools** üzerinden canlı sayfayı masaüstü (`1440×900`) ve mobil (`390×844`) görünümlerinde incele:
-  - Sıfır konsol ve ağ hatası
-  - Türkçe karakterlerin doğru fontta render olması
-  - Sıfır yatay taşma (`document.documentElement.scrollWidth <= window.innerWidth`)
-  - Vaka detayı aç/kapa etkileşimi, e-posta kopyalama geri bildirimi ve mobil menü testi
-  - Kontrast, okuma ölçüsü (`ch`) ve görsel hiyerarşi (squint testi)
-- [ ] **Adım 2:** Tespit edilen görsel veya etkileşimsel pürüzleri tek seferde düzelt ve yeniden doğrula.
-- [ ] **Adım 3:** Temiz üretim doğrulamasını çalıştır:
-  - `npm run lint` (0 hata)
-  - `npx tsc --noEmit` (0 hata)
-  - `npm run build` (`exit 0`, statik üretim hazır)
-- [ ] **Adım 4:** Kanıtlarla birlikte son özeti paylaş ve Vercel dağıtımına hazır olduğunu teyit et.
+1. **Faz 1:** Tasarım sistemi (`globals.css`, `layout.tsx`), `100dvh` terminal kabuğu, `10 Sektör × 100 Meslek` tam veri kataloğu (`catalog.ts`), üst telemetri barı, sol ray, meslek seçici matris (`[G]`).
+2. **Faz 2:** `VoiceScheduler` + `Web Audio SFX`, `Micro-Agent Forge`, çapraz-meslek sürü oluşturma.
+3. **Faz 3:** Paralel + Pipe + Relay motoru, `[F1] MATRIX`, `[PIPE TO ▸]`, çift yönlü **`GENEL ÇIKTI`**, `[F2] PATCHBAY`, `[F3] ARTIFACT & DIFF`, `[F4] TIMELINE`.
+4. **Faz 4:** Yerel keşif/çalıştırma API'leri, `npm run build` sıfır hata kontrolü ve Chrome DevTools ile masaüstü (`1440×900`) & mobil (`390×844`) görsel doğrulama.

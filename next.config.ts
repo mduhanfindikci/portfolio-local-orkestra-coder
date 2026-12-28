@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // `next dev` kullanıcının AGENTS.md dosyasına otomatik blok eklemesin.
+  output: "standalone",
   agentRules: false,
   experimental: { agentUpgrade: false },
 };

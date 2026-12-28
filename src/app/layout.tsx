@@ -1,41 +1,33 @@
 import type { Metadata, Viewport } from "next";
-import { IBM_Plex_Mono, IBM_Plex_Sans, Newsreader } from "next/font/google";
+import { IBM_Plex_Mono, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 
-const newsreader = Newsreader({
-  variable: "--font-newsreader",
+const plusJakartaSans = Plus_Jakarta_Sans({
+  variable: "--font-jakarta-sans",
   subsets: ["latin", "latin-ext"],
-  style: ["normal", "italic"],
+  weight: ["400", "500", "600", "700"],
   display: "swap",
 });
 
-const plexSans = IBM_Plex_Sans({
-  variable: "--font-plex-sans",
+const ibmPlexMono = IBM_Plex_Mono({
+  variable: "--font-plex-mono",
   subsets: ["latin", "latin-ext"],
   weight: ["400", "500", "600"],
   display: "swap",
 });
 
-const plexMono = IBM_Plex_Mono({
-  variable: "--font-plex-mono",
-  subsets: ["latin", "latin-ext"],
-  weight: ["400", "500"],
-  display: "swap",
-});
-
-const title =
-  "Muhammet Duhan Fındıkcı — AI İş Otomasyonu & Ürün Geliştirici";
+const title = "Portfolio Local Manager — Universal Local AI Agent Studio";
 const description =
-  "İstanbul'da Yönetim Bilişim Sistemleri okuyan Muhammet Duhan Fındıkcı; n8n ile iş süreçleri otomasyonu, AI ajan sistemleri ve modern web arayüzleri geliştiriyor.";
+  "Run local AI agents in parallel across Plan, Think, Create, Verify, and Voice lanes. Built for macOS & 100 professions across 10 sectors, with live Flow Map routing, real-time voice synthesis, and a bi-directional Master Output bus.";
 
 export const metadata: Metadata = {
   title,
   description,
-  openGraph: { title, description, locale: "tr_TR", type: "website" },
+  openGraph: { title, description, type: "website" },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#F7F5F0",
+  themeColor: "#0C0E12",
 };
 
 export default function RootLayout({
@@ -43,10 +35,12 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html
-      lang="tr"
-      className={`${newsreader.variable} ${plexSans.variable} ${plexMono.variable}`}
+      lang="en"
+      className={`${plusJakartaSans.variable} ${ibmPlexMono.variable}`}
     >
-      <body>{children}</body>
+      <body className="bg-canvas font-sans text-ink-primary antialiased selection:bg-[#E5A93C]/25 selection:text-ink-primary">
+        {children}
+      </body>
     </html>
   );
 }
