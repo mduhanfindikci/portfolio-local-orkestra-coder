@@ -988,11 +988,22 @@ export function App() {
                     className="h-7 max-w-[190px] rounded-lg border border-subtle bg-canvas px-2 font-mono text-[11px] text-ink-secondary focus:border-lane-plan focus:outline-none"
                   >
                     <option value="">{t.modelAuto}</option>
-                    {readyModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
+                    {readyModels.map((m) => {
+                      const isExternal = m.capabilities.includes("external_api");
+                      const tag = isExternal
+                        ? lang === "tr"
+                          ? " [HARİCİ/CLI]"
+                          : " [EXTERNAL CLI]"
+                        : lang === "tr"
+                          ? " [YEREL]"
+                          : " [LOCAL]";
+                      return (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                          {tag}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
 

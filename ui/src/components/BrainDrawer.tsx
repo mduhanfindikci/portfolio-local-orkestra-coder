@@ -33,6 +33,15 @@ interface BrainDrawerProps {
   toast: string | null;
 }
 
+const PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`;
+
+export function injectPreviewSandboxCsp(html: string): string {
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head([^>]*)>/i, `<head$1>${PREVIEW_CSP_META}`);
+  }
+  return `<!doctype html><html><head>${PREVIEW_CSP_META}</head><body>${html}</body></html>`;
+}
+
 export function BrainDrawer({
   lang,
   open,
@@ -320,8 +329,9 @@ export function BrainDrawer({
               {activeArt?.previewHtml ? (
                 <iframe
                   title="Vibecoder Live Preview"
-                  srcDoc={activeArt.previewHtml}
+                  srcDoc={injectPreviewSandboxCsp(activeArt.previewHtml)}
                   sandbox="allow-scripts"
+                  referrerPolicy="no-referrer"
                   className="min-h-0 w-full flex-1 bg-canvas"
                 />
               ) : (
