@@ -148,5 +148,7 @@ pub struct CheckpointRecord {
     pub file_path: String,
     pub workspace_path: String,
     pub existed_before: bool,
+    #[serde(default)]
+    pub backup_sha256: Option<String>,
     pub label: String,
 }

@@ -317,6 +317,14 @@ export async function stopVoice(): Promise<void> {
   }
 }
 
+export async function setWorkspace(workspace: string): Promise<string> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string>("cmd_set_workspace", { workspace });
+  }
+  return workspace;
+}
+
 export async function listWorkspaceFiles(
   workspace: string
 ): Promise<WorkspaceFileEntry[]> {

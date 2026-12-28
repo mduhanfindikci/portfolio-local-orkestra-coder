@@ -11,6 +11,7 @@ import {
   listWorkspaceFiles,
   loadSessions,
   saveSessions,
+  setWorkspace,
   speakText,
   startRun,
   stopVoice,
@@ -121,17 +122,27 @@ export function App() {
   const refreshSystem = useCallback(async (ws?: string) => {
     setScanning(true);
     try {
-      const snap = await discoverSystem(ws);
-      setSystem(snap);
-      if (snap.workspacePath && !ws) {
-        setWorkspacePath(snap.workspacePath);
+      let activeWs = ws;
+      if (ws) {
+        activeWs = await setWorkspace(ws);
+        setWorkspacePath(activeWs);
       }
-      const files = await listWorkspaceFiles(ws ?? snap.workspacePath).catch(
-        () => []
-      );
-      setWorkspaceFiles(files);
+      const snap = await discoverSystem(activeWs);
+      setSystem(snap);
+      const resolvedWs = activeWs ?? snap.workspacePath;
+      if (resolvedWs && !ws) {
+        setWorkspacePath(resolvedWs);
+        await setWorkspace(resolvedWs).catch(() => {});
+      }
+      if (resolvedWs) {
+        const files = await listWorkspaceFiles(resolvedWs).catch(() => []);
+        setWorkspaceFiles(files);
+      }
       const cps = await listCheckpoints().catch(() => []);
       setCheckpoints(cps);
+    } catch (err) {
+      setToast(String(err));
+      setTimeout(() => setToast(null), 3500);
     } finally {
       setScanning(false);
     }

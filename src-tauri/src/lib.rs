@@ -1,6 +1,6 @@
 use plm_core::checkpoint::{
     apply_file_with_checkpoint, list_checkpoints, list_workspace_files, read_workspace_file,
-    undo_checkpoint,
+    undo_checkpoint, validate_workspace_root,
 };
 use plm_core::discovery::discover_system;
 use plm_core::memory::{load_sessions_json, save_sessions_json};
@@ -10,13 +10,17 @@ use plm_core::types::{
 };
 use plm_core::voice::VoiceController;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+const MAX_CONCURRENT_RUNS: usize = 2;
+
 pub struct AppState {
     pub active_runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub voice: Arc<VoiceController>,
+    pub authorized_workspace: Mutex<Option<PathBuf>>,
 }
 
 impl Default for AppState {
@@ -24,26 +28,88 @@ impl Default for AppState {
         Self {
             active_runs: Mutex::new(HashMap::new()),
             voice: Arc::new(VoiceController::new()),
+            authorized_workspace: Mutex::new(None),
         }
     }
 }
 
+fn require_authorized_workspace(
+    state: &State<'_, AppState>,
+    requested: &str,
+) -> Result<String, String> {
+    let req_canon = validate_workspace_root(requested)?;
+    let guard = state
+        .authorized_workspace
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match guard.as_ref() {
+        Some(auth) if auth == &req_canon => Ok(auth.to_string_lossy().to_string()),
+        Some(auth) => Err(format!(
+            "Workspace mismatch: active authorized workspace is '{}'. Explicitly switch workspace first.",
+            auth.display()
+        )),
+        None => Err("No workspace is authorized yet. Call set_workspace first.".to_string()),
+    }
+}
+
 #[tauri::command]
-async fn cmd_discover_system(workspace: Option<String>) -> SystemSnapshot {
-    discover_system(workspace).await
+async fn cmd_discover_system(
+    state: State<'_, AppState>,
+    workspace: Option<String>,
+) -> Result<SystemSnapshot, String> {
+    let snap = discover_system(workspace).await;
+    if let Ok(canon) = validate_workspace_root(&snap.workspace_path) {
+        let mut guard = state
+            .authorized_workspace
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(canon);
+        }
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn cmd_set_workspace(state: State<'_, AppState>, workspace: String) -> Result<String, String> {
+    let canon = validate_workspace_root(&workspace)?;
+    let mut guard = state
+        .authorized_workspace
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let resolved = canon.to_string_lossy().to_string();
+    *guard = Some(canon);
+    Ok(resolved)
 }
 
 #[tauri::command]
 async fn cmd_start_run(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: RunRequest,
+    mut request: RunRequest,
 ) -> Result<String, String> {
     let run_id = request.run_id.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = state.active_runs.lock() {
+
+    {
+        let mut map = state.active_runs.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_CONCURRENT_RUNS {
+            return Err(
+                "Another run is already in progress. Stop it before starting a new one."
+                    .to_string(),
+            );
+        }
         map.insert(run_id.clone(), cancel.clone());
     }
+
+    // Bind run workspace strictly to the backend-authorized workspace if one is set.
+    let auth_ws = state
+        .authorized_workspace
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+    request.workspace_path = auth_ws;
 
     let voice = state.voice.clone();
     let lang = request.lang.clone();
@@ -57,7 +123,12 @@ async fn cmd_start_run(
 
         let res = execute_run(request, cancel, move |ev| {
             if let EngineEvent::VoiceSpoken { ref text, .. } = ev {
-                let _ = emit_voice.speak(text, &emit_lang, 1.08);
+                let voice_c = emit_voice.clone();
+                let txt = text.clone();
+                let l = emit_lang.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = voice_c.speak(&txt, &l, 1.08);
+                });
             }
             let _ = emit_app.emit("plm:event", &ev);
         })
@@ -74,9 +145,8 @@ async fn cmd_start_run(
         }
 
         if let Some(st) = app_handle.try_state::<AppState>() {
-            if let Ok(mut map) = st.active_runs.lock() {
-                map.remove(&run_id_done);
-            }
+            let mut map = st.active_runs.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&run_id_done);
         }
     });
 
@@ -85,28 +155,30 @@ async fn cmd_start_run(
 
 #[tauri::command]
 fn cmd_cancel_run(state: State<'_, AppState>, run_id: Option<String>) {
-    if let Ok(map) = state.active_runs.lock() {
-        if let Some(id) = run_id {
-            if let Some(flag) = map.get(&id) {
-                flag.store(true, Ordering::Relaxed);
-            }
-        } else {
-            for flag in map.values() {
-                flag.store(true, Ordering::Relaxed);
-            }
+    let map = state.active_runs.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(id) = run_id {
+        if let Some(flag) = map.get(&id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    } else {
+        for flag in map.values() {
+            flag.store(true, Ordering::Relaxed);
         }
     }
     state.voice.stop();
 }
 
 #[tauri::command]
-fn cmd_speak_text(
+async fn cmd_speak_text(
     state: State<'_, AppState>,
     text: String,
     lang: String,
     rate: Option<f32>,
 ) -> Result<(), String> {
-    state.voice.speak(&text, &lang, rate.unwrap_or(1.08))
+    let voice = state.voice.clone();
+    tauri::async_runtime::spawn_blocking(move || voice.speak(&text, &lang, rate.unwrap_or(1.08)))
+        .await
+        .map_err(|e| format!("Voice task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -115,23 +187,34 @@ fn cmd_stop_voice(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn cmd_list_workspace_files(workspace: String) -> Result<Vec<WorkspaceFileEntry>, String> {
-    list_workspace_files(&workspace, 160)
+fn cmd_list_workspace_files(
+    state: State<'_, AppState>,
+    workspace: String,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    list_workspace_files(&auth, 160)
 }
 
 #[tauri::command]
-fn cmd_read_workspace_file(workspace: String, rel_path: String) -> Result<String, String> {
-    read_workspace_file(&workspace, &rel_path)
+fn cmd_read_workspace_file(
+    state: State<'_, AppState>,
+    workspace: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    read_workspace_file(&auth, &rel_path)
 }
 
 #[tauri::command]
 fn cmd_apply_vibecode_file(
+    state: State<'_, AppState>,
     workspace: String,
     rel_path: String,
     content: String,
     label: String,
 ) -> Result<CheckpointRecord, String> {
-    apply_file_with_checkpoint(&workspace, &rel_path, &content, &label)
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    apply_file_with_checkpoint(&auth, &rel_path, &content, &label)
 }
 
 #[tauri::command]
@@ -160,6 +243,7 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             cmd_discover_system,
+            cmd_set_workspace,
             cmd_start_run,
             cmd_cancel_run,
             cmd_speak_text,
