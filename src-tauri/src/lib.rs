@@ -2,6 +2,7 @@ use plm_core::checkpoint::{
     apply_file_with_checkpoint, list_checkpoints, list_workspace_files, read_workspace_file,
     undo_checkpoint, validate_workspace_root,
 };
+use plm_core::cli_runner::CancelSignal;
 use plm_core::discovery::discover_system;
 use plm_core::memory::{load_sessions_json, save_sessions_json};
 use plm_core::orchestrator::execute_run;
@@ -11,14 +12,13 @@ use plm_core::types::{
 use plm_core::voice::VoiceController;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_CONCURRENT_RUNS: usize = 2;
 
 pub struct AppState {
-    pub active_runs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub active_runs: Mutex<HashMap<String, CancelSignal>>,
     pub voice: Arc<VoiceController>,
     pub authorized_workspace: Mutex<Option<PathBuf>>,
 }
@@ -89,7 +89,7 @@ async fn cmd_start_run(
     mut request: RunRequest,
 ) -> Result<String, String> {
     let run_id = request.run_id.clone();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = CancelSignal::new();
 
     {
         let mut map = state.active_runs.lock().unwrap_or_else(|p| p.into_inner());
@@ -157,12 +157,12 @@ async fn cmd_start_run(
 fn cmd_cancel_run(state: State<'_, AppState>, run_id: Option<String>) {
     let map = state.active_runs.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(id) = run_id {
-        if let Some(flag) = map.get(&id) {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(sig) = map.get(&id) {
+            sig.cancel();
         }
     } else {
-        for flag in map.values() {
-            flag.store(true, Ordering::Relaxed);
+        for sig in map.values() {
+            sig.cancel();
         }
     }
     state.voice.stop();

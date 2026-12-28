@@ -1,12 +1,10 @@
-use crate::cli_runner::run_local_cli;
+use crate::cli_runner::{run_local_cli, CancelSignal};
 use crate::discovery::discover_system;
 use crate::ollama::{stream_chat, OllamaMessage};
 use crate::types::{
     BrainStepStatus, EngineEvent, Lane, RunRequest, RunStrategy, VibecoderArtifact,
 };
 use chrono::Local;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -175,7 +173,7 @@ fn summarize_for_voice(answer: &str, lang: &str) -> String {
 
 pub async fn execute_run<FEmit>(
     req: RunRequest,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
     emit: FEmit,
 ) -> Result<String, String>
 where
@@ -220,18 +218,27 @@ where
                 &req.prompt,
                 req.workspace_path.as_deref(),
                 cancel.clone(),
-                move |line| {
-                    emit_clone(EngineEvent::ChatDelta {
-                        run_id: run_id_clone.clone(),
-                        delta: format!("{line}\n"),
-                    });
+                move |line, is_stderr| {
+                    if is_stderr {
+                        emit_clone(EngineEvent::BrainLog {
+                            run_id: run_id_clone.clone(),
+                            lane: Lane::Build,
+                            ts: now_hms(),
+                            text: format!("[stderr] {line}"),
+                        });
+                    } else {
+                        emit_clone(EngineEvent::ChatDelta {
+                            run_id: run_id_clone.clone(),
+                            delta: format!("{line}\n"),
+                        });
+                    }
                 },
             )
             .await;
 
             match res {
                 Ok(out) => {
-                    for art in extract_artifacts(&out) {
+                    for art in extract_artifacts(&out.stdout) {
                         emit(EngineEvent::ArtifactReady {
                             run_id: req.run_id.clone(),
                             artifact: art,
@@ -244,18 +251,29 @@ where
                             lane: Lane::Build,
                             title: format!("Local CLI ({pref})"),
                             model: pref.to_string(),
-                            status: "DONE".to_string(),
-                            summary: if is_tr { "Tamamlandı" } else { "Completed" }.to_string(),
-                            detail: out.chars().take(1200).collect(),
+                            status: if out.cancelled { "SKIPPED" } else { "DONE" }.to_string(),
+                            summary: if out.cancelled {
+                                if is_tr {
+                                    "İptal edildi"
+                                } else {
+                                    "Cancelled"
+                                }
+                            } else if is_tr {
+                                "Tamamlandı"
+                            } else {
+                                "Completed"
+                            }
+                            .to_string(),
+                            detail: out.stdout.chars().take(1200).collect(),
                             elapsed_ms: run_start.elapsed().as_millis() as u64,
                         },
                     });
                     emit(EngineEvent::RunFinished {
                         run_id: req.run_id.clone(),
                         elapsed_ms: run_start.elapsed().as_millis() as u64,
-                        cancelled: cancel.load(Ordering::Relaxed),
+                        cancelled: out.cancelled || cancel.is_cancelled(),
                     });
-                    return Ok(out);
+                    return Ok(out.stdout);
                 }
                 Err(err) => {
                     emit(EngineEvent::BrainLog {
@@ -398,7 +416,7 @@ where
             },
         });
 
-        if req.voice_enabled && !cancel.load(Ordering::Relaxed) {
+        if req.voice_enabled && !cancel.is_cancelled() {
             emit(EngineEvent::VoiceSpoken {
                 run_id: req.run_id.clone(),
                 text: summarize_for_voice(&out.content, &req.lang),
@@ -408,7 +426,7 @@ where
         emit(EngineEvent::RunFinished {
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
-            cancelled: cancel.load(Ordering::Relaxed),
+            cancelled: cancel.is_cancelled(),
         });
         return Ok(out.content);
     }
@@ -476,7 +494,7 @@ where
     )
     .await?;
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         emit(EngineEvent::RunFinished {
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
@@ -577,7 +595,7 @@ where
     )
     .await?;
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         emit(EngineEvent::RunFinished {
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
@@ -766,7 +784,7 @@ where
     });
 
     // STEP 5: OPTIONAL VOICE BRIEFING
-    if req.voice_enabled && !cancel.load(Ordering::Relaxed) {
+    if req.voice_enabled && !cancel.is_cancelled() {
         let spoken = summarize_for_voice(&build_out.content, &req.lang);
         emit(EngineEvent::BrainStep {
             run_id: req.run_id.clone(),
@@ -795,7 +813,7 @@ where
     emit(EngineEvent::RunFinished {
         run_id: req.run_id.clone(),
         elapsed_ms: run_start.elapsed().as_millis() as u64,
-        cancelled: cancel.load(Ordering::Relaxed),
+        cancelled: cancel.is_cancelled(),
     });
 
     Ok(build_out.content)

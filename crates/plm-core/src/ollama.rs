@@ -1,7 +1,6 @@
+use crate::cli_runner::CancelSignal;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,7 +40,7 @@ pub async fn stream_chat<FContent, FThink>(
     model: &str,
     messages: Vec<OllamaMessage>,
     allow_thinking: bool,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
     mut on_content: FContent,
     mut on_thinking: FThink,
 ) -> Result<OllamaOutput, String>
@@ -78,8 +77,12 @@ where
     let mut full_content = String::new();
     let mut full_thinking = String::new();
 
-    while let Some(item) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
+    while let Some(item) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        next = stream.next() => next,
+    } {
+        if cancel.is_cancelled() {
             break;
         }
         let chunk = item.map_err(|e| format!("Stream read error: {e}"))?;
