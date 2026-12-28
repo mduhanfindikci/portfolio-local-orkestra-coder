@@ -1,0 +1,20 @@
+[package]
+name = "portfolio-local-manager-app"
+version = "2.0.0"
+description = "Portfolio Local Manager — Native Rust Local AI Agent & Vibecoder Studio"
+authors = ["Muhammet Duhan Fındıkcı"]
+edition = "2021"
+
+[lib]
+name = "plm_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+plm-core = { path = "../crates/plm-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }

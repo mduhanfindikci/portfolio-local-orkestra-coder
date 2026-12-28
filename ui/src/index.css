@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #0b0d11;
+  --bg-surface: #12151c;
+  --bg-elevated: #191d27;
+  --bg-input: #0e1117;
+  --border-subtle: #232936;
+  --border-strong: #363f52;
+  --ink-primary: #f0f3f7;
+  --ink-secondary: #a2adb9;
+  --ink-muted: #687484;
+
+  --lane-plan: #e8b04b;
+  --lane-think: #5bbce0;
+  --lane-build: #4ade80;
+  --lane-verify: #8fd6be;
+  --lane-voice: #f29457;
+  --lane-err: #f0625d;
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-input: var(--bg-input);
+  --color-subtle: var(--border-subtle);
+  --color-strong: var(--border-strong);
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-lane-plan: var(--lane-plan);
+  --color-lane-think: var(--lane-think);
+  --color-lane-build: var(--lane-build);
+  --color-lane-verify: var(--lane-verify);
+  --color-lane-voice: var(--lane-voice);
+  --color-lane-err: var(--lane-err);
+
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: #2d3544 transparent;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--lane-plan);
+  outline-offset: 1px;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.brain-pulse {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brain-pulse {
+    animation: none;
+  }
+}

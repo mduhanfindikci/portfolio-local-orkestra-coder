@@ -1,97 +1,79 @@
-# Portfolio Local Manager
+# Portfolio Local Manager v2 — Native Rust Local AI & Vibecoder Studio
 
-**Universal Local AI Agent Studio for macOS (Apple Silicon `.dmg` + Local Web)**
+**4.1 MB Native macOS App (Apple Silicon `.dmg`) · Pure Rust Core (`crates/plm-core`) + Tauri v2 · Calm Foreground Chat + Silent Background Multi-Agent Brain + Optimize Vibecoder · English & Turkish (`EN / TR`)**
 
-Run your local AI agents (`Ollama`, `OpenCode`, `Claude Code`, `Gemini CLI`, `OpenAI Codex`, `Aider`, and native macOS Voice) together in one clean, fast desktop studio. Split any task into **Plan · Think · Create · Verify · Voice** lanes, run micro-agents in parallel, route outputs between agents with a live **Flow Map (Patchbay)**, hear real-time spoken narration, and manage everything from a bi-directional **Master Output** bus.
-
-Built for **everyone** — not just engineers. Includes **13 One-Click Studio Recipes** (including a 6-department **Game Studio Swarm**) and a searchable directory of **10 Sectors × 100 Professions**, with full **English (`EN`)** and **Turkish (`TR`)** interface support.
+> **97.8% smaller than Electron:** Built with a pure compiled Rust async engine (`tokio` + direct Ollama streaming + safe file checkpoints + macOS native voice) and Apple's native `WKWebView` — zero Node.js, zero Chromium, instant startup.
 
 ---
 
-## Highlights
+## Our Philosophy: *"Calm Surface, Furious Background Brain"*
 
-- **Native macOS Desktop App (`.dmg`):** Runs locally at full Apple Silicon speed — zero cloud hosting needed. Uses an embedded standalone server inside Electron with full access to your installed local AI tools.
-- **Full Bilingual Support (`EN` / `TR`):** Instant 1-click language switcher in the top bar for English and Turkish.
-- **Auto-Discovery of Local AI Runtimes:** Detects `Ollama` (with direct streaming `/api/generate`), `OpenCode`, `Claude Code`, `Gemini CLI`, `OpenAI Codex`, `Aider`, and native macOS voice synthesis (`say` + Web Speech API).
-- **10 Sectors × 100 Professions Directory (`G`):** Instant 4-agent starter teams for Software, Data & MIS, Video/Audio/Media, Design, Writing & Language, Marketing & Sales, Finance & Business, Education & Law, Health & Science, and Industry & Logistics — or mix roles across sectors in one workspace.
-- **13 Flagship Studio Recipes:** One-click multi-department teams including **Game Studio Swarm** (`Game Director`, `Systems Critic`, `Gameplay Coder`, `Narrative & Art`, `QA Lead`, `Voice Director`) and **Solo Giant Company** (cross-sector founder team).
-- **4 Orchestration Modes:**
-  - **Parallel:** All micro-agents run simultaneously.
-  - **Step-by-Step (`Pipeline`):** `Plan → Think → Create → Verify → Voice`.
-  - **Debate Loop (`Relay`):** Agents pass outputs back and forth to critique and refine (with a configurable round circuit-breaker).
-  - **Compare (`Arena`):** Agents solve independently for side-by-side comparison.
-- **Visual Signal Flow Map (`Patchbay`):** Wire any agent's `OUT` port to any other agent's `IN` port with animated signal cables and 1-click live firing.
-- **Live Voice Engine (`Zero API Key`):** Priority voice queue with real-time waveform bars, speed control, tactile terminal sound cues, and native Turkish/English narration.
-- **Bi-Directional Master Output (`Genel Çıktı`):** Every agent's key deliverables gather in one unified feed. Send any block straight back into another agent, narrate it aloud, fork a new micro-agent from it, or export the whole session to Markdown (`.md`).
+Most AI tools force you to choose between a basic single-model chat box or a noisy 10-pane developer cockpit. **Portfolio Local Manager v2** gives you both without the chaos:
+
+1. **Calm Foreground Chat:** Open the app and talk naturally — whether you're a software engineer, game designer, lawyer, doctor, architect, YouTuber, or founder.
+2. **Silent Background Multi-Agent Brain (Rust `tokio`):**
+   - **Adaptive Complexity Router:** Quick questions take the **Fast Path** (`< 1s` direct local reply). Bigger goals automatically wake your background Rust team: **`Planner` → `Critic (Think)` → `Builder` → `Verifier` → `Voice`**.
+   - **Zero Clutter, 100% Transparency:** A clean single-line status strip sits above every answer (`✓ Planned · Critic reviewed · Built · Verified`). Click **`Inspect Brain (⌘E)`** anytime to peek into every background agent's live plan, critique, and execution log.
+3. **Optimize Vibecoder Studio (Zero-Fear Local Coding):**
+   - **Instant Live Preview:** Ask for any UI, calculator, dashboard, or mini-game in **Vibecoder** mode and interact with it live right beside your chat.
+   - **Auto-Checkpoint Shield (`Undo Restore`):** Before applying any code to your Mac project folder, the Rust core automatically snapshots the previous file so you can roll back in 1 click.
+   - **Apple Silicon Smart Routing:** Automatically pairs your fast local model (e.g., `Ollama qwen3.5:9b` MLX) for planning/chat with your deeper model (e.g., `gemma4:12b` / `deepseek-r1`) for background critique, plus real CLI agents (`OpenCode`, `Claude Code`, `Gemini CLI`, `Codex`, `Aider`).
+4. **10 Sectors × 100 Professions (`G`) + Full `EN / TR` Bilingual UI:** Switch roles or languages in 1 click.
+5. **100% Local & Private:** Conversations and checkpoints live strictly on your Mac (`~/Library/Application Support/PortfolioLocalManager/`).
 
 ---
 
-## Quick Start (macOS)
+## Download & Install (macOS Apple Silicon)
 
-### Option 1 — Build & Install Native `.dmg` on Your Mac (Apple Silicon)
+1. Download **`Portfolio.Local.Manager_2.0.0_aarch64.dmg`** (~4.1 MB) from **[GitHub Releases](https://github.com/mduhanfindikci/portfolio/releases/latest)**.
+2. Open the `.dmg` and drag **Portfolio Local Manager** to **Applications**.
+3. On first launch (unsigned local build), right-click → **Open** (or allow in *System Settings → Privacy & Security*).
+4. Make sure [Ollama](https://ollama.com) is running locally (`ollama serve`) with any model (e.g., `ollama pull qwen3.5:9b` or `gemma4:12b`) — the Rust engine detects all installed models and CLIs automatically!
+
+---
+
+## Build from Source (Rust + Tauri v2)
+
+Prerequisites: Rust (`rustc` / `cargo`), Node.js (for bundling static UI assets only — never shipped in the `.dmg`), and macOS Command Line Tools.
 
 ```bash
 git clone https://github.com/mduhanfindikci/portfolio.git
 cd portfolio
-npm install
-npm run desktop:dmg
+npm install && npm install --prefix ui
+npm run tauri:dmg
 ```
 
-This creates `dist/Portfolio Local Manager-1.0.0-arm64.dmg`. Open the `.dmg`, drag **Portfolio Local Manager** to **Applications**, and launch it natively on your Mac.
-
-### Option 2 — Run Locally in Development
-
-```bash
-npm install
-npm run dev
-```
-
-Open `http://localhost:3000` (or launch the native Electron shell alongside it with `npm run desktop:dev`).
+Output: `target/release/bundle/dmg/Portfolio Local Manager_2.0.0_aarch64.dmg` (~4.1 MB).
 
 ---
 
-## Connecting Your Local AI Tools
+## Architecture
 
-Portfolio Local Manager automatically enriches `PATH` for macOS Homebrew, `/usr/local/bin`, and `~/.opencode/bin`:
-
-- **Ollama:** Start `ollama serve` (and pull e.g. `ollama pull deepseek-r1:14b` or `qwen2.5-coder`) — models appear automatically under **Local AI** and stream directly via `http://127.0.0.1:11434/api/generate`.
-- **CLI Agents:** Install any of `claude`, `gemini`, `codex`, `opencode`, or `aider` — switch **Engine: Real Local Mac AI** in the command bar to run live local processes.
-- **Voice Narration:** Works out of the box with zero API keys using macOS native voices and the Web Speech API.
-
----
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-| :--- | :--- |
-| `⌘K` / `Ctrl+K` | Open Search & Command Palette |
-| `G` | Open 10 Sectors × 100 Professions Directory |
-| `N` | Create Custom Micro-Agent |
-| `F1` – `F4` | Switch Views (`Workspace`, `Flow Map`, `Outputs`, `Timeline`) |
-| `Z` | Expand / Restore Focused Agent Card |
-| `M` | Expand / Compact Master Output |
-| `V` | Mute / Unmute Live Voice |
-| `Esc` | Close Open Modal / Restore Zoom |
+```text
+portfolio/
+├── crates/plm-core/          # 100% Pure Rust multi-agent engine (UI-agnostic)
+│   ├── discovery.rs          # Live macOS Ollama MLX + CLI + Apple Silicon hardware probe
+│   ├── ollama.rs             # Token-by-token async HTTP streaming client
+│   ├── cli_runner.rs         # Enriched-PATH async runner for OpenCode / Claude / Gemini / Codex
+│   ├── orchestrator.rs       # Adaptive Fast-Path + Silent Background Swarm (Plan→Critic→Build→Verify)
+│   ├── checkpoint.rs         # Vibecoder auto-snapshot & 1-click rollback shield
+│   ├── memory.rs             # Local Mac persistent session store
+│   └── voice.rs              # Native macOS `say` voice controller (EN / TR)
+├── src-tauri/                # Tauri v2 native macOS shell (Overlay titlebar, IPC event stream)
+└── ui/                       # Lightweight Vite + React 19 + Tailwind v4 static frontend
+```
 
 ---
 
 ## Türkçe Özet
 
-**Portfolio Local Manager**, bilgisayarındaki yerel AI araçlarını (`Ollama`, `OpenCode`, `Claude Code`, `Gemini CLI`, `Codex`, `Aider`) ve canlı ses sentezini tek bir yerel macOS masaüstü uygulamasında (`.dmg`) birleştiren evrensel çoklu-ajan stüdyosudur.
+**Portfolio Local Manager v2**, web/Electron ağırlığını (`190 MB`) tamamen bırakıp **saf Rust çekirdek (`crates/plm-core`) + Tauri v2** ile baştan yazılmış **~4.1 MB** boyutunda native macOS masaüstü uygulamasıdır.
 
-- **Herkes için anlaşılır arayüz:** Üst bardan tek tıkla **`EN / TR`** dil değişimi; yalnızca yazılımcılar için değil, **10 sektördeki 100 mesleğin tamamı** için hazır ekipler ve **13 Tek Kalem Stüdyo Reçetesi** (Oyun Stüdyosu Sürüsü dahil).
-- **Canlı çıktı yönlendirme (`Akış Haritası`):** Herhangi bir ajanın çıktısını tek tıkla başka bir ajana gönderebilir, tartışma döngüsü (`Tartışma Döngüsü`) kurabilir veya çift yönlü **Genel Çıktı** havuzundan herhangi bir bloğu başka bir ajana tekrar fırlatabilirsin.
-- **Sıfır API Key ile canlı ses:** Ajan özetleri ve dublaj provaları doğrudan Mac'inde sesli okunur.
-- **Kurulum:** `npm install && npm run desktop:dmg` komutuyla doğrudan Apple Silicon Mac için `.dmg` kurulum dosyası üretilir.
+- **Ana ekranda sakin sohbet, arka planda güçlü çoklu-ajan beyni:** Sen sadece istediğini yazarsın; Rust motoru arka planda `Plan → Kritik → Üretim → Doğrulama` ajanlarını kendi Mac'indeki yerel modellerle (`Ollama qwen3.5:9b`, `gemma4:12b`, `OpenCode` vb.) koşturur. İstediğin an **`Beyin (⌘E)`** çekmecesini açıp arka planda dönen planı ve eleştirileri izleyebilirsin.
+- **Optimize Vibecoder:** Üretilen arayüz/araçları sohbetin yanında **Canlı Önizleme** ile anında çalıştır, projene **otomatik yedekli (Checkpoint)** kaydet ve beğenmezsen tek tıkla geri al.
+- **100 Meslek (`G`) + Çift Dil (`EN / TR`) + Yerel Sesli Özet:** Yazılımcıdan oyun stüdyosuna, avukattan doktora kadar 10 sektör ve 100 mesleğin tamamı tek uygulamada.
 
 ---
-
-## Tech Stack
-
-- **UI & Runtime:** Next.js 16 (App Router, Standalone), React 19, TypeScript 6 (`strict`), Tailwind CSS v4
-- **Desktop Packaging:** Electron 35 + `electron-builder` (macOS `arm64` `.dmg`)
-- **Typography:** `Plus Jakarta Sans` + `IBM Plex Mono` (`latin` & `latin-ext`)
-- **Audio:** Web Speech API + Web Audio API + macOS `say`
 
 ## License
 

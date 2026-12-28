@@ -1,69 +1,15 @@
 {
   "name": "portfolio-local-manager",
-  "version": "1.0.0",
-  "description": "Universal Local AI Agent Studio for macOS — Run parallel Plan, Think, Create, Verify & Voice micro-agents across 100 professions.",
+  "version": "2.0.0",
   "private": true,
-  "main": "desktop/main.cjs",
+  "description": "Native Rust + Tauri v2 Local AI Agent & Vibecoder Studio for macOS",
   "scripts": {
-    "dev": "next dev --webpack",
-    "build": "next build --webpack",
-    "start": "next start",
-    "lint": "eslint",
-    "desktop:prepare": "npm run build && node scripts/prepare-desktop.mjs",
-    "desktop:dev": "PLM_DEV_URL=http://127.0.0.1:3000 electron .",
-    "desktop:dmg": "npm run desktop:prepare && electron-builder --mac dmg --arm64"
-  },
-  "dependencies": {
-    "next": "^16.5.3",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "ui:dev": "npm run dev --prefix ui",
+    "ui:build": "npm run build --prefix ui",
+    "tauri:dev": "tauri dev",
+    "tauri:dmg": "tauri build --bundles dmg"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.3.5",
-    "@types/node": "^26.6.12",
-    "@types/react": "^19.3.4",
-    "@types/react-dom": "^19.3.0",
-    "electron": "^35.1.5",
-    "electron-builder": "^26.0.12",
-    "eslint": "^9.39.5",
-    "eslint-config-next": "^16.5.3",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^6.0.3"
-  },
-  "build": {
-    "appId": "com.mduhanfindikci.portfoliolocalmanager",
-    "productName": "Portfolio Local Manager",
-    "directories": {
-      "output": "dist",
-      "buildResources": "build"
-    },
-    "files": [
-      "desktop/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "desktop-build/app-server",
-        "to": "app-server",
-        "filter": [
-          "**/*"
-        ]
-      }
-    ],
-    "mac": {
-      "category": "public.app-category.developer-tools",
-      "icon": "build/icon.icns",
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64"
-          ]
-        }
-      ]
-    },
-    "dmg": {
-      "title": "Portfolio Local Manager"
-    }
+    "@tauri-apps/cli": "^2.5.0"
   }
 }

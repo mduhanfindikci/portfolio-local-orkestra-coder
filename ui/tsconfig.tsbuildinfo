@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/braindrawer.tsx","./src/components/messagecontent.tsx","./src/components/professionmodal.tsx","./src/lib/bridge.ts","./src/lib/i18n.ts","./src/lib/professions.ts","./src/lib/types.ts"],"version":"5.9.3"}

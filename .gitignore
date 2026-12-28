@@ -1,8 +1,10 @@
 node_modules/
-.next/
+ui/node_modules/
+ui/dist/
+target/
+src-tauri/target/
+src-tauri/gen/
 dist/
-desktop-build/
 *.dmg
-*.tsbuildinfo
 .DS_Store
 .env*.local
