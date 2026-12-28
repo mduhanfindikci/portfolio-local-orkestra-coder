@@ -2,12 +2,14 @@
   "name": "portfolio-local-orkestra-coder",
   "version": "2.0.0",
   "private": true,
-  "description": "Portfolio Local Orkestra Coder — Native Rust + Tauri v2 Local AI & Vibecoder Studio for macOS",
+  "description": "Portfolio Local Orkestra Coder — Native macOS Rust + Tauri v2 local multi-agent pipeline and SHA-256 checkpoint rollback studio",
   "scripts": {
     "ui:dev": "npm run dev --prefix ui",
+    "ui:lint": "npm run lint --prefix ui",
+    "ui:test": "npm run test --prefix ui",
     "ui:build": "npm run build --prefix ui",
     "tauri:dev": "tauri dev",
-    "tauri:dmg": "tauri build --bundles dmg"
+    "tauri:dmg": "bash scripts/build-dmg.sh"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

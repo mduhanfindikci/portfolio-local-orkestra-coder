@@ -17,8 +17,9 @@
 - **Symlink & Path Traversal Defense:** `safe_join_canonical` validates every path component individually, rejects `..`, absolute paths, null bytes, `.git` entries, and any existing symlink component, and verifies that the canonicalized target remains strictly inside the canonical workspace root. Directory listings use `symlink_metadata()` and skip symlinks.
 - **Atomic Writes & Integrity-Checked Rollback:** Writes go through a same-directory temporary file, preserve existing Unix file permissions, call `sync_all()`, and atomically rename into place. Checkpoints record the SHA-256 digest of each backup file and abort rollback if the backup digest does not match. Concurrent checkpoint mutations are serialized by a mutex, and evicted backup files are cleaned up from disk.
 
-### 2. Subprocess & CLI Execution (`crates/plm-core/src/cli_runner.rs`, `crates/plm-core/src/voice.rs`)
+### 2. Subprocess Execution & Confirmed Build Check (`crates/plm-core/src/cli_runner.rs`, `src-tauri/src/lib.rs`, `ui/src/components/BrainDrawer.tsx`)
 - **No Shell Execution:** External binaries are spawned directly via `tokio::process::Command` / `std::process::Command` without `sh -c`. Only whitelisted binaries (`opencode`, `claude`, `gemini`, `codex`, `cargo`, `npm`, and macOS `say`) are invoked.
+- **Explicit Confirmation Gate for Build Check:** Because `cargo check` executes `build.rs`/proc-macros and `npm run build` executes `package.json` scripts (including AI-generated edits), triggering **Build Check** requires an explicit UI confirmation dialog (`role="alertdialog"`) displaying the exact `cwd` and command, backed by a mandatory `confirmed: bool` parameter enforced in `cmd_verify_workspace`.
 - **Option-Injection Mitigation:** CLI prompts reject null bytes, enforce a 256 KB ceiling, and neutralize leading `-`. macOS `say` always terminates flags with `--` before passing user/model text.
 - **Deadlock, Timeout & Cancellation Safety:** Both `stdout` and `stderr` are drained concurrently into bounded 2 MiB buffers to prevent pipe-buffer deadlocks. Processes run with `kill_on_drop(true)`, enforce timeouts (120s for CLI agents, 90s for Build Check), support instant cancellation via `tokio::select!`, check non-zero exit codes, and reap terminated child processes.
 
@@ -37,10 +38,10 @@
 
 We explicitly disclose controls that are **not yet implemented**:
 
-1. **No Apple Developer ID Signing / Hardened Runtime / Notarization:** macOS builds are currently unsigned. Users building or downloading unsigned `.dmg` files do not have cryptographic publisher verification or Apple notarization.
-2. **No OS-Level Sandbox Around Spawned CLI Agents:** When running `opencode`, `claude`, `gemini`, `codex`, `cargo check`, or `npm run build`, those child processes execute with the logged-in macOS user's normal filesystem and network permissions. Only invoke trusted workspaces and CLIs.
-3. **TOCTOU Window Between Path Check and Kernel Open:** While component-by-component symlink verification and canonicalization block standard symlink attacks, standard POSIX path-based file operations retain a narrow microsecond TOCTOU race if a local malicious process concurrently swaps directory entries inside the workspace.
-4. **Inline Styles in Main CSP:** `style-src 'self' 'unsafe-inline'` is currently allowed in the main Tauri window to support dynamic layout styles; script execution remains restricted to `'self'`.
+1. **No Apple Developer ID Signing / Hardened Runtime / Notarization:** macOS builds are deep ad-hoc sealed (`codesign --force --deep --sign -` + `codesign --verify --deep --strict`) so the bundle resources and `Info.plist` are internally consistent, but they are **not** signed with a paid Apple Developer ID certificate or notarized by Apple. Browser-downloaded DMGs receive `com.apple.quarantine`, causing Apple Silicon Gatekeeper to report the app as "damaged" until quarantine is cleared (`xattr -cr`) or the app is built locally from source.
+2. **No OS-Level Sandbox Around Spawned CLI / Build Tools:** When running `opencode`, `claude`, `gemini`, `codex`, `cargo check`, or `npm run build`, those child processes execute with the logged-in macOS user's normal filesystem and network permissions. Only run Build Check or CLI tools on trusted workspaces after reviewing diffs.
+3. **TOCTOU Window Between Path Check and Kernel Open:** Component-by-component symlink verification and canonicalization block standard symlink attacks, while POSIX path-based file operations retain a narrow microsecond TOCTOU race if a local malicious process concurrently swaps directory entries inside the workspace.
+4. **Inline Styles in Main CSP:** `style-src 'self' 'unsafe-inline'` is allowed in the main Tauri window to support dynamic inline styling; script execution remains restricted to `'self'`.
 5. **Supply-Chain Tooling:** Automated `cargo-audit`, `cargo-deny`, SBOM generation, and SLSA provenance attestations are not yet enabled in CI.
 
 ---

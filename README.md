@@ -1,91 +1,135 @@
 # Portfolio Local Orkestra Coder
 
-**Native macOS Desktop App (Rust Core `crates/plm-core` + Tauri v2 + React/Vite) · Local Ollama & CLI Multi-Agent Orchestrator · Vibecoder Workspace with Atomic Checkpoints · English & Turkish (`EN / TR`)**
+**Native macOS Desktop Studio (Rust `crates/plm-core` + Tauri v2 + React/Vite) focused on two core engineering primitives:**
+1. **Inspectable Sequential Multi-Agent Pipeline (`Planner → Critic → Builder → Format Check`)** for local Ollama models and whitelisted CLI agents.
+2. **Atomic Workspace Apply & SHA-256 Verified Checkpoint Rollback** with symlink/traversal defense, permission preservation, sandboxed live preview, and user-confirmed project build checks.
 
-> Built with a pure Rust async core (`tokio`, `reqwest`, `serde`) and macOS's native `WKWebView` via Tauri v2 — no bundled Chromium or Node.js runtime in the macOS application bundle.
+> Pure Rust async core (`tokio`, `reqwest`, `serde`) paired with macOS's built-in `WKWebView` via Tauri v2 — no bundled Chromium or Node.js runtime inside the macOS `.app` bundle.
+
+---
+
+## Core Capabilities
+
+### 1. Inspectable Sequential Multi-Agent Pipeline (`⌘E`)
+- **Fast Path vs. Staged Pipeline:** Short queries run as a single direct local Ollama request; complex tasks run sequential **`Planner` → `Critic` → `Builder` → `Format Check`** stages with shared recent conversation context.
+- **Apple Silicon Memory-Aware Routing:** On Macs with `< 24 GB` unified memory, all stages stay pinned to one loaded Ollama model to prevent mid-run model eviction/thrashing. On `>= 24 GB` Macs with 2+ models installed, the Critic stage can use a second model.
+- **Process & Stream Safety:** Concurrent bounded `stdout`/`stderr` draining (prevents pipe-buffer deadlocks), non-zero exit-code reporting, instant `tokio::select!` cancellation, timeouts, `kill_on_drop`, and byte-safe UTF-8 line decoding for multi-byte languages (including Turkish).
+
+### 2. Atomic File Apply & SHA-256 Checkpoint Rollback
+- **Backend Workspace Authorization:** Every read, write, list, rollback, and verification IPC call must match the canonical workspace explicitly authorized via `set_workspace`.
+- **Symlink & Traversal Defense:** Rejects `..`, null bytes, `.git` paths, symlink escapes (verified component-by-component via `symlink_metadata` + `canonicalize`), and sensitive directories (`/`, `/System`, `/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `Library/Keychains`).
+- **Crash-Safe Writes & Verified Undo:** Writes go through a same-directory temp file + Unix permission preservation + `sync_all()` + atomic `rename()`. Prior contents are archived with a pure-Rust FIPS 180-4 **SHA-256** digest under `~/Library/Application Support/PortfolioLocalOrkestraCoder/checkpoints/`, and rollback aborts if a backup file is tampered with or corrupted.
+
+### 3. Sandboxed Live Preview & Confirmed Build Check
+- **Isolated Preview:** Generated HTML/CSS/JS runs inside `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer">` with an injected `default-src 'none'` meta CSP (blocks network calls and parent DOM access).
+- **Honest Verification Separation:**
+  - **`Format Check`** runs automatically and explicitly states it only validates non-empty output and balanced markdown code fences (` ``` `).
+  - **`Build Check`** runs actual `cargo check --workspace` or `npm run build` inside the authorized workspace **only after an explicit code-execution confirmation dialog** (and backend `confirmed: true` IPC guard), because build tools execute local scripts (`build.rs`, proc-macros, `package.json` scripts) including AI-generated edits.
+
+*(Secondary utilities: bilingual `EN / TR` UI, optional macOS `say --` voice summary, and optional system-prompt Role Presets accessible via `G`.)*
 
 ---
 
 ## Screenshots & Demo
 
-> *Media placeholders — capture on Apple Silicon macOS after building locally and place assets under `docs/screenshots/`.*
+> *Visual placeholders — place Apple Silicon macOS captures under `docs/screenshots/`.*
 
-- **Main Chat & Inspect Brain Drawer (`⌘E`):** `<!-- TODO: add docs/screenshots/chat-and-brain.png -->`
-- **Vibecoder Live Preview & Checkpoint Rollback:** `<!-- TODO: add docs/screenshots/vibecoder-preview.png -->`
+- **Sequential Pipeline & Inspect Drawer (`⌘E`):** `<!-- TODO: add docs/screenshots/pipeline-drawer.png -->`
+- **Sandboxed Live Preview & SHA-256 Rollback:** `<!-- TODO: add docs/screenshots/vibecoder-rollback.png -->`
 - **End-to-End Walkthrough GIF:** `<!-- TODO: add docs/screenshots/demo.gif -->`
 
 ---
 
-## What It Actually Does
+## macOS Installation & Gatekeeper Notice ("Damaged / Hasar Görmüş" Warning)
 
-1. **Foreground Chat + Inspectable Background Pipeline:**
-   - **Fast Path:** Simple/short prompts (or explicit `Fast` mode) make a single streaming request to local Ollama.
-   - **Staged Multi-Agent Pipeline (`Deep Swarm` / `Vibecoder` / complex `Auto`):** Runs sequential stages — **`Planner` → `Critic` → `Builder` → `Format Check` → optional `Voice`** — sharing recent conversation context across stages.
-   - Stages run **sequentially** (not simultaneously) so each stage consumes the prior stage's output and avoids saturating local unified memory.
-   - **Apple Silicon Memory-Aware Routing:** On machines with `< 24 GB` RAM, Planner, Critic, and Builder stay on the same loaded Ollama model to avoid mid-run model swapping. On machines with `>= 24 GB` RAM and 2+ installed models, Critic may use a second model.
-   - Open **`Inspect Brain (⌘E)`** to inspect stage timings, summaries, logs, and generated code blocks.
+> **Important (Apple Silicon macOS):** This open-source release is **ad-hoc sealed (`codesign --verify --deep --strict`)**, **NOT signed with a paid Apple Developer ID certificate or notarized by Apple**.
+>
+> When you download an un-notarized `.dmg` through a web browser, macOS stamps it with `com.apple.quarantine`. On Apple Silicon Macs, Gatekeeper blocks quarantined ad-hoc apps with the misleading message:
+> - *"Portfolio Local Orkestra Coder is damaged and can't be opened. You should move it to the Trash."*
+> - *"“Portfolio Local Orkestra Coder” hasar görmüş olduğu için açılamıyor. Onu Çöp Sepeti’ne taşımalısınız."*
+>
+> **The file is not corrupted.** You have two clean, verifiable ways to run it:
 
-2. **Honest Verification (Format Check vs. Real Build Check):**
-   - The automatic **`Format Check`** step at the end of a run only verifies that output is non-empty and markdown code fences (` ``` `) are balanced. **It does not compile, lint, or test code.**
-   - For real project verification, click **`Build Check` / `Derleme Kontrolü`** in the Vibecoder drawer. It executes `cargo check --workspace` (when `Cargo.toml` is present) or `npm run build` (when `package.json` is present) inside the authorized workspace with a 90-second timeout and returns the actual exit code and command output.
+### Option A — Build Locally from Source (Recommended, Zero Quarantine)
+Building locally produces an un-quarantined `.app` and `.dmg` directly on your Mac:
 
-3. **Vibecoder Preview & Safe File Checkpoints:**
-   - **Sandboxed Live Preview:** Generated HTML/CSS/JS blocks can be previewed inside an isolated `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer">` with a strict `default-src 'none'` meta CSP (blocks network fetches inside preview).
-   - **Atomic Apply & SHA-256 Rollback:** Applying a file to your authorized workspace writes via a temporary file + `fsync` + atomic rename while preserving Unix file permissions, stores a backup with its SHA-256 digest under `~/Library/Application Support/PortfolioLocalOrkestraCoder/checkpoints/`, and verifies the backup digest before rollback.
-   - Symlinks, `.git` edits, path traversal (`..`), and sensitive system/credential directories (`/`, `/System`, `/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `Library/Keychains`) are rejected by the Rust backend.
+```bash
+git clone https://github.com/mduhanfindikci/portfolio-local-orkestra-coder.git
+cd portfolio-local-orkestra-coder
+npm install && npm install --prefix ui
+npm run tauri:dmg
+```
 
-4. **10 Sectors × 100 Professions (`G`) + Bilingual UI (`EN / TR`) + macOS Voice:**
-   - Switch between 100 role presets across 10 sectors and toggle English/Turkish UI.
-   - Optional voice briefing uses macOS's built-in `/usr/bin/say` with `--` argument termination.
+### Option B — Verify SHA-256 and Clear Browser Quarantine on Downloaded DMG
+1. Download both `Portfolio Local Orkestra Coder_2.0.0_aarch64.dmg` and `.sha256` from **[GitHub Releases](https://github.com/mduhanfindikci/portfolio-local-orkestra-coder/releases/latest)**.
+2. Verify integrity **before** clearing quarantine:
+   ```bash
+   shasum -a 256 -c "Portfolio Local Orkestra Coder_2.0.0_aarch64.dmg.sha256"
+   ```
+3. Mount the `.dmg`, drag **Portfolio Local Orkestra Coder.app** to `/Applications`, then clear the browser quarantine flag:
+   ```bash
+   xattr -cr "/Applications/Portfolio Local Orkestra Coder.app"
+   ```
+4. Launch normally from `/Applications`.
 
 ---
 
 ## Privacy & Data Flow: Local vs. External CLI
 
-This application is **local-first**, not blanket "100% offline" under every setting. Data handling depends directly on the runtime you select in the model picker:
-
 | Runtime Label in UI | Execution Path | Network / Data Boundary |
 | :--- | :--- | :--- |
-| **`[LOCAL]` / `[YEREL]`** (Ollama) | HTTP streaming to `http://127.0.0.1:11434` | Prompts stay on your Mac. No telemetry, no external CDN requests (native Apple system fonts only). |
-| **`[EXTERNAL CLI]` / `[HARİCİ/CLI]`** (`opencode`, `claude`, `gemini`, `codex`) | Spawns the locally installed CLI binary in the authorized workspace | **May transmit prompts and workspace files to third-party cloud APIs** according to that CLI's own provider configuration and credentials. |
-| **macOS Voice (`say`)** | Local `/usr/bin/say` subprocess | Stays local on your Mac. |
-| **Local Storage** | `~/Library/Application Support/PortfolioLocalOrkestraCoder/` | Stores `sessions.json` (max 8 MB, atomic writes, corrupt files backed up) and up to 30 file checkpoints. |
+| **`[LOCAL]` / `[YEREL]`** (Ollama) | HTTP streaming to `http://127.0.0.1:11434` | Prompts stay on your Mac. Zero external CDNs or telemetry (native Apple system fonts only). |
+| **`[EXTERNAL CLI]` / `[HARİCİ/CLI]`** (`opencode`, `claude`, `gemini`, `codex`) | Spawns locally installed CLI binary in the authorized workspace | **May send prompts and workspace files to third-party cloud APIs** via that CLI's own configuration and credentials. Runs with your OS user privileges. |
+| **Local Storage** | `~/Library/Application Support/PortfolioLocalOrkestraCoder/` | Atomic `sessions.json` (8 MB cap; corrupt files backed up as `sessions.corrupt.<ts>.bak`) and up to 30 SHA-256 checkpoints. |
 
-For full threat model and security limitations, see [SECURITY.md](SECURITY.md).
+See [SECURITY.md](SECURITY.md) for the full threat model and residual risks.
 
 ---
 
-## Build & Run from Source (macOS)
+## Engineering Decisions & Trade-offs / Kararlarım ve Nedenleri
 
-### Prerequisites
-- macOS 12+ (developed and tested on Apple Silicon `arm64`)
-- Rust toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
-- Node.js 22+ and npm (used only to bundle static UI assets at build time)
-- [Ollama](https://ollama.com) running locally (`ollama serve`) with at least one pulled model (e.g. `ollama pull qwen3.5:9b`)
+### 1. Why a UI-Agnostic Rust Core (`crates/plm-core`) + Tauri v2 instead of Electron or SwiftUI?
+- **Electron rejected:** Shipping Chromium + Node.js inflated v1 to ~190 MB and duplicated browser memory on a machine already running 7–12 GB local LLMs.
+- **Pure SwiftUI deferred:** Rendering streaming markdown, syntax-highlighted code blocks, and an isolated interactive HTML preview is faster to iterate in `WKWebView` while keeping the entire engine (`plm-core`) pure Rust so a future CLI or SwiftUI frontend can link against the exact same crate.
+- **Trade-off:** Relying on `WKWebView` requires an explicit, strict Content Security Policy and iframe sandbox rather than native AppKit views.
 
-### Development & Verification
+### 2. Why a Sequential Pipeline + `< 24 GB` Single-Model Routing instead of Parallel Local Agents?
+- On 16 GB Apple Silicon Macs, running two 9B–12B quantized models concurrently causes Ollama to evict and reload gigabytes of weights across unified memory, turning "parallelism" into severe swap thrashing.
+- Running `Planner → Critic → Builder` **sequentially** lets each stage consume the previous stage's concrete output while keeping memory predictable (`< 24 GB` RAM stays on one loaded model; `>= 24 GB` unlocks a distinct Critic model).
+
+### 3. Why Atomic JSON + SHA-256 File Checkpoints instead of Auto-Committing to Git or Using SQLite?
+- **Why not auto-git checkpoints?** Many scratch folders are not Git repositories, and silently mutating a user's Git index, stash, or reflog violates developer trust.
+- **Why not SQLite for v2?** Session history and a rolling window of 30 file snapshots fit cleanly in bounded, inspectable JSON written via `temp file → fsync → atomic rename`, avoiding schema migrations while preserving Unix file modes and verifying backup SHA-256 digests before rollback.
+- **Trade-off:** Bounded to 8 MB session history and 30 checkpoints; if full-text search across thousands of sessions is ever needed, `memory.rs` is isolated behind a single module boundary.
+
+### 4. Why Separate `Format Check` from a User-Confirmed `Build Check` instead of an LLM "Verifier"?
+- An LLM checking another LLM's output is **not verification** — labeling it "Verified" gives false confidence.
+- Conversely, automatically running `cargo check` or `npm run build` after an AI edit is a **code-execution hazard**, because `build.rs`, proc-macros, and `package.json` scripts run arbitrary code with the user's permissions.
+- Therefore, automatic checks stay strictly passive (`Format Check`), and real compilation (`Build Check`) is opt-in behind both an explicit UI confirmation dialog (`alertdialog`) and a backend `confirmed: bool` IPC check.
+
+### 5. Why Explicit `[LOCAL]` vs. `[EXTERNAL CLI]` Labeling & Zero External CDNs?
+- Calling an app "100% private" while letting users trigger cloud-backed CLIs (`claude`, `gemini`, `codex`, `opencode`) or loading Google Fonts on launch is dishonest.
+- Removing Google Fonts enforces zero outbound requests from the WebView, and runtime badges make every cloud boundary visible before a prompt is sent.
+
+### Kararlarım ve Nedenleri (Türkçe Özet — Mülakat Özeti)
+1. **Electron yerine Saf Rust Çekirdek (`plm-core`) + Tauri v2:** 7–12 GB yerel LLM çalışan bir Mac'te Chromium + Node.js yükü taşımamak ve orkestrasyon/dosya güvenliğini arayüzden bağımsız, test edilebilir saf Rust kütüphanesine almak için seçildi.
+2. **Paralel yerine Sıralı Ajan Hattı + `< 24 GB` Tek Model Kuralı:** 16 GB Apple Silicon bellekte aynı anda iki büyük model çalıştırmak Ollama'da sürekli model boşaltıp yüklemeye (thrashing) yol açar; sıralı akış hem bağlamı taşır hem belleği kararlı tutar.
+3. **Otomatik Git Commit yerine SHA-256 Atomik Yedekler:** Kullanıcının Git indeksini/stash'ini kirletmemek ve Git olmayan klasörlerde de çalışmak için `geçici dosya → izin koruma → fsync → atomik rename` + SHA-256 bütünlük doğrulaması kuruldu.
+4. **Sahte "LLM Verifier" yerine Dürüst `Biçim Kontrolü` + Onaylı `Derleme Kontrolü`:** Bir dil modelinin diğerini onaylaması derleme testi değildir; gerçek `cargo check` / `npm run build` ise yapay zekânın yazdığı betikleri çalıştırabileceği için hem arayüz onay penceresi hem de Rust IPC `confirmed` şartı arkasına alındı.
+5. **Yerel / Harici Sınır Şeffaflığı:** WebView'dan tüm harici CDN/font istekleri kaldırıldı; `[YEREL]` (Ollama `127.0.0.1`) ile `[HARİCİ/CLI]` araçları kullanıcıya açıkça ayrıştırıldı.
+
+---
+
+## Development & Verification (Matches CI)
 
 ```bash
-# Install root Tauri CLI and UI dependencies
-npm install
-npm install --prefix ui
-
-# Run full verification suite (matches GitHub Actions CI)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
-npm run lint --prefix ui
-npm run test --prefix ui
-npm run build --prefix ui
-
-# Launch local development window
-npm run tauri:dev
-
-# Build local macOS Apple Silicon .dmg
-npm run tauri:dmg
+npm run ui:lint
+npm run ui:test
+npm run ui:build
 ```
-
-Build artifact path: `target/release/bundle/dmg/Portfolio Local Orkestra Coder_2.0.0_aarch64.dmg`.
 
 ---
 
@@ -94,57 +138,21 @@ Build artifact path: `target/release/bundle/dmg/Portfolio Local Orkestra Coder_2
 ```text
 .
 ├── .github/workflows/ci.yml      # macOS Rust fmt/clippy/test + Ubuntu UI lint/test/build
-├── crates/plm-core/              # UI-agnostic Rust engine + integration tests
+├── crates/plm-core/              # UI-agnostic Rust core + integration tests
 │   ├── src/
 │   │   ├── discovery.rs          # 30s-cached Ollama, CLI & macOS hardware probe
 │   │   ├── ollama.rs             # Byte-safe UTF-8 line streaming client + instant cancel
 │   │   ├── cli_runner.rs         # Concurrent stdout/stderr pipes, timeout, cancel, exit checks
 │   │   ├── orchestrator.rs       # Fast Path, sequential pipeline, Format Check & Build Check
-│   │   ├── checkpoint.rs         # Workspace validation, symlink defense, atomic writes, SHA-256
-│   │   ├── memory.rs             # Atomic sessions.json store with corruption preservation
-│   │   └── voice.rs              # macOS `say` controller with `--` option guard & Drop cleanup
+│   │   ├── checkpoint.rs         # Workspace auth, symlink defense, atomic writes, SHA-256
+│   │   ├── memory.rs             # Atomic sessions.json store with corruption backup
+│   │   └── voice.rs              # macOS `say --` controller with Drop cleanup
 │   └── tests/                    # Security, concurrency, deadlock, UTF-8 & core tests
-├── src-tauri/                    # Tauri v2 macOS shell, strict CSP & workspace-guarded IPC
-├── ui/                           # React 19 + TypeScript + Tailwind v4 static frontend + tests
-├── SECURITY.md                   # Threat model, security controls & known limitations
-└── REPO_SPLIT_PLAN.md            # Plan to split this app from personal portfolio commit daa673e
+├── scripts/build-dmg.sh          # Ad-hoc deep codesign + strict verify + UDZO DMG + SHA-256
+├── src-tauri/                    # Tauri v2 shell, strict CSP & confirmed/workspace-guarded IPC
+├── ui/                           # React 19 + TypeScript + Tailwind v4 frontend + tests
+└── SECURITY.md                   # Threat model, controls & residual risks
 ```
-
----
-
-## Decisions & Rationale / Kararlarım ve Nedenleri
-
-### Engineering Decisions Reflected in Code
-- **Rust core (`crates/plm-core`) + Tauri v2 instead of Electron:** Chosen in commit `6024c10` to eliminate the bundled Chromium and Node.js runtime from the macOS `.dmg` while keeping orchestration, streaming, process control, and filesystem safety UI-agnostic and testable in Rust.
-- **Sequential pipeline + `< 24 GB` single-model routing:** Chosen over parallel multi-model inference to keep memory pressure predictable on 16 GB Apple Silicon Macs and avoid Ollama model thrashing.
-- **Atomic JSON files + SHA-256 checkpoints instead of a database migration layer:** Keeps storage inspectable, dependency-light, and safe against partial writes or silent corruption (`sessions.corrupt.<ts>.bak`).
-- **Explicit separation of `Format Check` vs. `Build Check`:** Prevents an LLM self-review or regex fence check from ever being mislabeled as real compiler/test verification.
-
-### Author Notes *(To Be Filled by Project Owner)*
-- `[TODO: Bu uygulamayı neden kişisel bir macOS çalışma ortamı olarak geliştirdiğinizi ve hangi günlük iş akışınızı çözmeyi hedeflediğinizi ekleyin.]`
-- `[TODO: 100 meslek kataloğunu ve çift dilli (EN/TR) tasarımı ekleme kararınızın arkasındaki motivasyonu paylaşın.]`
-
----
-
-## Known Issues & Distribution Status
-
-- **Unsigned & Un-notarized macOS Build:** Local `.dmg` builds are currently unsigned (no Apple Developer ID certificate, no Hardened Runtime, no Apple notarization). macOS Gatekeeper will warn on first launch unless signed and notarized with an Apple Developer account.
-- **External CLI Privileges:** Whitelisted CLI runtimes (`opencode`, `claude`, `gemini`, `codex`) run as normal user processes inside the authorized workspace without macOS App Sandbox or Seatbelt isolation.
-- **No Automated Supply-Chain Attestation Yet:** SBOM generation, SLSA Build Provenance, and automated `cargo-audit` / `cargo-deny` gates are not yet configured in CI.
-- **Single-Workspace Verification:** `Build Check` currently supports workspaces with root `Cargo.toml` or `package.json`; nested monorepo projects require opening the specific package folder as the workspace.
-- **Runtime Benchmarks Not Measured:** Idle/load RAM and token latency vary by Ollama model quantization and hardware; no synthetic `< 1s` or fixed-RAM guarantees are claimed.
-
----
-
-## Türkçe Özet
-
-**Portfolio Local Orkestra Coder**, Rust çekirdek (`crates/plm-core`) + Tauri v2 ile geliştirilmiş bir macOS masaüstü yerel yapay zeka ve kodlama arayüzüdür.
-
-- **Sakin Sohbet + İncelenebilir Arka Plan Hattı:** Kısa isteklerde tek yerel Ollama çağrısı yapar; karmaşık isteklerde sıralı `Planlayıcı → Eleştirmen → Üretici → Biçim Kontrolü` adımlarını çalıştırır. **`Beyni İncele (⌘E)`** çekmecesinden tüm adımlar şeffafça izlenebilir.
-- **Dürüst Doğrulama:** Otomatik **Biçim Kontrolü** yalnızca kod bloklarının dengeli olduğunu denetler; gerçek derleme testi değildir. Gerçek kontrol için Vibecoder panelindeki **Derleme Kontrolü** (`cargo check --workspace` veya `npm run build`) kullanılır.
-- **Yerel ve Harici Ayrımı:** `[YEREL]` etiketli Ollama modelleri veriyi yalnızca `127.0.0.1:11434` üzerinde işler; `[HARİCİ/CLI]` araçları (`OpenCode`, `Claude`, `Gemini`, `Codex`) kendi yapılandırmalarına göre harici bulut API'lerine veri gönderebilir.
-- **Güvenli Checkpoint & Geri Alma:** Dosya yazımları atomik olarak ve Unix izinleri korunarak yapılır; symlink kaçışları, `..` yol manipülasyonları ve hassas sistem klasörleri backend tarafından engellenir; geri alma öncesi SHA-256 bütünlüğü doğrulanır.
-- **Dağıtım Durumu:** Uygulama şu an imzasız (Apple Developer ID ve notarization olmadan) yerel derleme olarak üretilmektedir. Ayrıntılar için [SECURITY.md](SECURITY.md) dosyasına bakın.
 
 ---
 
