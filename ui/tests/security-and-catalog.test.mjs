@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import path from "node:path";
+
+const uiRoot = process.cwd();
+
+test("index.html makes zero external CDN requests (no Google Fonts)", () => {
+  const html = readFileSync(path.join(uiRoot, "index.html"), "utf8");
+  assert.doesNotMatch(html, /fonts\.googleapis\.com/i);
+  assert.doesNotMatch(html, /fonts\.gstatic\.com/i);
+  assert.match(html, /Portfolio Local Orkestra Coder/);
+});
+
+test("tauri.conf.json enables restrictive CSP and matches app name", () => {
+  const confRaw = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "tauri.conf.json"),
+    "utf8"
+  );
+  const conf = JSON.parse(confRaw);
+  assert.equal(conf.productName, "Portfolio Local Orkestra Coder");
+  assert.equal(typeof conf.app.security.csp, "string");
+  assert.match(conf.app.security.csp, /default-src 'self'/);
+  assert.match(conf.app.security.csp, /object-src 'none'/);
+});
+
+test("professions catalog contains 10 sectors and 100 unique professions", () => {
+  const src = readFileSync(
+    path.join(uiRoot, "src", "lib", "professions.ts"),
+    "utf8"
+  );
+  const sectorIds = [...src.matchAll(/id:\s*"([a-z_]+)"/g)].map((m) => m[1]);
+  assert.equal(sectorIds.length, 10);
+  const blockMatches = [...src.matchAll(/professions:\s*\[([\s\S]*?)\]/g)];
+  assert.equal(blockMatches.length, 10);
+  const items = blockMatches.flatMap((m) =>
+    [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1])
+  );
+  assert.equal(items.length, 100);
+  assert.equal(new Set(items).size, 100);
+});
+
+test("BrainDrawer injects restrictive preview CSP into sandboxed iframe", () => {
+  const src = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  assert.match(src, /default-src 'none'/);
+  assert.match(src, /sandbox="allow-scripts"/);
+  assert.match(src, /referrerPolicy="no-referrer"/);
+});
