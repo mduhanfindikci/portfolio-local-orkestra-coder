@@ -1,11 +1,18 @@
+use plm_core::cli_runner::CancelSignal;
 use plm_core::mcp_client::{
     is_tool_auto_approved, load_mcp_servers_in, save_mcp_servers_in, McpManager,
 };
-use plm_core::types::McpServerConfig;
+use plm_core::orchestrator::{
+    extract_artifacts_for_project, load_attached_context, parse_mcp_tool_request,
+    resolve_stage_models, McpApprovalHub,
+};
+use plm_core::types::{McpServerConfig, StageModelConfig};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -142,4 +149,139 @@ rl.on('line', (line) => {
     assert!(mgr.list_connected_statuses().await.is_empty());
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn mcp_approval_hub_aborts_immediately_on_cancel_without_leaking_pending_entry() {
+    let hub = Arc::new(McpApprovalHub::new());
+    let cancel = CancelSignal::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_trigger.cancel();
+    });
+
+    let t0 = Instant::now();
+    let res = hub
+        .wait_for_approval("run-1", "call-1", cancel, Duration::from_secs(30))
+        .await;
+    assert!(res.is_err());
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    // Pending entry must be cleaned up on cancel so no leak remains.
+    assert!(hub.resolve("run-1", "call-1", true).is_err());
+}
+
+#[tokio::test]
+async fn mcp_approval_hub_resolves_approved_and_rejected_calls() {
+    let hub = Arc::new(McpApprovalHub::new());
+    let hub_c = hub.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        hub_c.resolve("run-2", "call-ok", true).unwrap();
+    });
+    let approved = hub
+        .wait_for_approval(
+            "run-2",
+            "call-ok",
+            CancelSignal::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("resolved");
+    assert!(approved);
+
+    let hub_r = hub.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        hub_r.resolve("run-2", "call-no", false).unwrap();
+    });
+    let rejected = hub
+        .wait_for_approval(
+            "run-2",
+            "call-no",
+            CancelSignal::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("resolved reject");
+    assert!(!rejected);
+}
+
+#[test]
+fn resolve_stage_models_supports_cli_as_builder_and_keeps_local_planner_critic() {
+    let models = vec!["qwen3.5:9b".to_string(), "gemma4:12b".to_string()];
+    let stage = StageModelConfig {
+        planner: None,
+        critic: Some("ollama:gemma4:12b".to_string()),
+        builder: Some("cli:opencode".to_string()),
+    };
+    let (planner, critic, builder) = resolve_stage_models(&models, None, &stage, 16);
+    assert_eq!(planner, "qwen3.5:9b");
+    assert_eq!(critic, "gemma4:12b");
+    assert_eq!(builder, "cli:opencode");
+
+    // External CLI must NEVER silently override Planner or Critic even if passed in config.
+    let bad_stage = StageModelConfig {
+        planner: Some("cli:claude".to_string()),
+        critic: Some("cli:gemini".to_string()),
+        builder: None,
+    };
+    let (p2, c2, b2) = resolve_stage_models(&models, None, &bad_stage, 16);
+    assert_eq!(p2, "qwen3.5:9b");
+    assert_eq!(c2, "qwen3.5:9b");
+    assert_eq!(b2, "qwen3.5:9b");
+}
+
+#[test]
+fn extract_artifacts_maps_csharp_to_assets_scripts_for_unity_projects() {
+    let md = r#"
+Here are the Unity scripts:
+
+```csharp PlayerController.cs
+using UnityEngine;
+public class PlayerController : MonoBehaviour {}
+```
+
+```cs
+using UnityEngine;
+public class CameraRig : MonoBehaviour {}
+```
+"#;
+    let arts = extract_artifacts_for_project(md, "unity");
+    assert_eq!(arts.len(), 2);
+    assert_eq!(
+        arts[0].file_path.as_deref(),
+        Some("Assets/Scripts/PlayerController.cs")
+    );
+    assert_eq!(
+        arts[1].file_path.as_deref(),
+        Some("Assets/Scripts/Script2.cs")
+    );
+}
+
+#[test]
+fn parse_mcp_tool_request_extracts_strict_json_tool_call_block() {
+    let text = "Let me check Unity first.\n```mcp_tool\n{\"server\":\"mock-unity\",\"tool\":\"ping_unity\",\"arguments\":{\"scene\":\"Main\"}}\n```\n";
+    let (srv, tool, args) = parse_mcp_tool_request(text).expect("parsed mcp tool request");
+    assert_eq!(srv, "mock-unity");
+    assert_eq!(tool, "ping_unity");
+    assert_eq!(args["scene"], "Main");
+
+    // Malformed JSON or missing fields returns None cleanly.
+    assert!(parse_mcp_tool_request("```mcp_tool\n{bad json}\n```").is_none());
+    assert!(parse_mcp_tool_request("plain text with no tool block").is_none());
+}
+
+#[test]
+fn load_attached_context_caps_files_and_skips_unsafe_paths() {
+    let ws = make_temp_dir("attach-ctx");
+    fs::write(ws.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+    let ctx = load_attached_context(
+        ws.to_str().unwrap(),
+        &["a.rs".to_string(), "../escape.rs".to_string()],
+    );
+    assert!(ctx.contains("a.rs"));
+    assert!(ctx.contains("pub fn alpha()"));
+    assert!(!ctx.contains("escape.rs"));
+    let _ = fs::remove_dir_all(&ws);
 }

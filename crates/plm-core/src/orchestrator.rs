@@ -1,20 +1,113 @@
-use crate::checkpoint::validate_workspace_root;
+use crate::checkpoint::{
+    apply_batch_with_checkpoints, read_workspace_file, validate_workspace_root,
+};
 use crate::cli_runner::{run_command_streaming, run_local_cli, CancelSignal};
-use crate::discovery::discover_system_cached;
+use crate::desktop_bridge::detect_project_environment;
+use crate::discovery::{discover_system_cached, enriched_path};
+use crate::mcp_client::{is_tool_auto_approved, load_mcp_servers, McpManager};
 use crate::ollama::{stream_chat, OllamaMessage};
 use crate::types::{
-    BrainStepStatus, ChatHistoryItem, EngineEvent, Lane, ProjectVerificationResult, RunRequest,
-    RunStrategy, VibecoderArtifact,
+    BatchApplyItem, BrainStepStatus, ChatHistoryItem, EngineEvent, ExecutionMode, Lane,
+    McpToolInfo, ProjectVerificationResult, RunRequest, RunStrategy, StageModelConfig,
+    VibecoderArtifact,
 };
 use chrono::Local;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use uuid::Uuid;
+
+pub const MAX_AUTONOMOUS_TURNS: u8 = 3;
+pub const MAX_MCP_CALLS_PER_RUN: usize = 6;
+pub const MAX_ATTACHED_FILES: usize = 6;
+pub const MAX_ATTACHED_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_ATTACHED_TOTAL_BYTES: usize = 160 * 1024;
+pub const MAX_MCP_TOOLS_IN_PROMPT: usize = 24;
+pub const MAX_MCP_SCHEMA_BYTES: usize = 8 * 1024;
+pub const MCP_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Coordinates async pause/resume approvals for mid-run MCP tool calls.
+#[derive(Default)]
+pub struct McpApprovalHub {
+    pending: Mutex<HashMap<(String, String), oneshot::Sender<bool>>>,
+}
+
+impl McpApprovalHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn wait_for_approval(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        cancel: CancelSignal,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        let key = (run_id.to_string(), call_id.to_string());
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(key.clone(), tx);
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("Cancelled while waiting for MCP tool approval.".to_string()),
+            res = rx => res.map_err(|_| "MCP approval channel closed.".to_string()),
+            _ = tokio::time::sleep(timeout) => Err(format!(
+                "MCP tool approval timed out after {}s.",
+                timeout.as_secs()
+            )),
+        };
+
+        // Always remove pending entry on every exit path to prevent leaks.
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&key);
+        }
+
+        outcome
+    }
+
+    pub fn resolve(&self, run_id: &str, call_id: &str, approved: bool) -> Result<(), String> {
+        let key = (run_id.to_string(), call_id.to_string());
+        let sender = {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&key)
+        };
+        match sender {
+            Some(tx) => tx
+                .send(approved)
+                .map_err(|_| "Approval waiter already finished.".to_string()),
+            None => Err(format!(
+                "No pending MCP approval for run '{run_id}', call '{call_id}'."
+            )),
+        }
+    }
+
+    pub fn cancel_run(&self, run_id: &str) {
+        let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|(r, _), _| r != run_id);
+    }
+}
 
 fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
 }
 
 fn should_use_swarm(req: &RunRequest) -> bool {
+    if req.execution_mode == ExecutionMode::WorkspaceAutonomous
+        || req.stage_models.planner.is_some()
+        || req.stage_models.critic.is_some()
+        || req.stage_models.builder.is_some()
+    {
+        return true;
+    }
     match req.strategy {
         RunStrategy::Fast => false,
         RunStrategy::DeepSwarm | RunStrategy::Vibecoder => true,
@@ -36,6 +129,8 @@ fn should_use_swarm(req: &RunRequest) -> bool {
                 "contract",
                 "strategy",
                 "dashboard",
+                "unity",
+                "script",
                 "oyun",
                 "yap",
                 "tasarla",
@@ -85,6 +180,34 @@ pub fn pick_models(models: &[String], preferred: Option<&str>, memory_gb: u64) -
     (primary, critic)
 }
 
+fn clean_local_stage_override(raw: Option<&str>) -> Option<String> {
+    let val = raw?.trim();
+    if val.is_empty() || val.starts_with("cli:") {
+        return None;
+    }
+    Some(val.strip_prefix("ollama:").unwrap_or(val).to_string())
+}
+
+/// Resolves `(planner_model, critic_model, builder_model)` honoring per-stage overrides.
+/// External CLIs (`cli:*`) are allowed ONLY on Builder (never silently spawning paid CLIs on Planner/Critic).
+pub fn resolve_stage_models(
+    models: &[String],
+    preferred: Option<&str>,
+    stage_models: &StageModelConfig,
+    memory_gb: u64,
+) -> (String, String, String) {
+    let (base_primary, base_critic) = pick_models(models, preferred, memory_gb);
+    let planner =
+        clean_local_stage_override(stage_models.planner.as_deref()).unwrap_or(base_primary);
+    let critic = clean_local_stage_override(stage_models.critic.as_deref()).unwrap_or(base_critic);
+    let builder = match stage_models.builder.as_deref().map(str::trim) {
+        Some(b) if b.starts_with("cli:") => b.to_string(),
+        Some(b) if !b.is_empty() => b.strip_prefix("ollama:").unwrap_or(b).to_string(),
+        _ => planner.clone(),
+    };
+    (planner, critic, builder)
+}
+
 fn format_recent_context(history: &[ChatHistoryItem]) -> String {
     if history.is_empty() {
         return String::new();
@@ -102,7 +225,71 @@ fn format_recent_context(history: &[ChatHistoryItem]) -> String {
     format!("\n\nRECENT CONVERSATION CONTEXT:\n{}\n", recent.join("\n"))
 }
 
+/// Reads up to `MAX_ATTACHED_FILES` authorized workspace files safely for prompt context.
+pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
+    if workspace.trim().is_empty() || rel_paths.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+
+    for rel in rel_paths.iter().take(MAX_ATTACHED_FILES) {
+        let Ok(content) = read_workspace_file(workspace, rel) else {
+            continue;
+        };
+        let mut clipped = String::new();
+        for ch in content.chars() {
+            if clipped.len() + ch.len_utf8() > MAX_ATTACHED_FILE_BYTES
+                || total_bytes + clipped.len() + ch.len_utf8() > MAX_ATTACHED_TOTAL_BYTES
+            {
+                break;
+            }
+            clipped.push(ch);
+        }
+        if clipped.is_empty() {
+            continue;
+        }
+        total_bytes += clipped.len();
+        out.push_str(&format!("\n--- ATTACHED FILE: {rel} ---\n{clipped}\n"));
+        if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nWORKSPACE ATTACHED FILES:{out}\n")
+    }
+}
+
+/// Parses a strict ```mcp_tool JSON``` request block emitted by an agent.
+pub fn parse_mcp_tool_request(text: &str) -> Option<(String, String, Value)> {
+    let marker = "```mcp_tool";
+    let start = text.find(marker)?;
+    let after = &text[start + marker.len()..];
+    let nl = after.find('\n')?;
+    let body = &after[nl + 1..];
+    let end = body.find("```")?;
+    let raw_json = body[..end].trim();
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    let server = parsed.get("server")?.as_str()?.trim();
+    let tool = parsed.get("tool")?.as_str()?.trim();
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    let args = parsed
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    Some((server.to_string(), tool.to_string(), args))
+}
+
 pub fn extract_artifacts(markdown: &str) -> Vec<VibecoderArtifact> {
+    extract_artifacts_for_project(markdown, "generic")
+}
+
+pub fn extract_artifacts_for_project(markdown: &str, project_kind: &str) -> Vec<VibecoderArtifact> {
     let mut artifacts = Vec::new();
     let mut rest = markdown;
     let mut idx = 0usize;
@@ -123,13 +310,26 @@ pub fn extract_artifacts(markdown: &str) -> Vec<VibecoderArtifact> {
         if code.is_empty() {
             continue;
         }
-        idx += 1;
 
         let mut parts = header.split_whitespace();
         let lang = parts.next().unwrap_or("text").to_lowercase();
+        // Never surface internal MCP tool call blocks as disk artifacts.
+        if lang == "mcp_tool" {
+            continue;
+        }
+
+        idx += 1;
         let explicit_path = parts
             .next()
-            .map(|p| p.trim_matches([':', '"', '\'']).to_string());
+            .map(|p| p.trim_matches([':', '"', '\'']).to_string())
+            .map(|p| {
+                if project_kind == "unity" && (lang == "cs" || lang == "csharp") && !p.contains('/')
+                {
+                    format!("Assets/Scripts/{p}")
+                } else {
+                    p
+                }
+            });
 
         let is_html = lang == "html"
             || code.contains("<!DOCTYPE html")
@@ -140,9 +340,21 @@ pub fn extract_artifacts(markdown: &str) -> Vec<VibecoderArtifact> {
             "tsx" | "jsx" => Some(format!("src/Component{idx}.{lang}")),
             "ts" | "typescript" => Some(format!("src/module{idx}.ts")),
             "rs" | "rust" => Some(format!("src/module{idx}.rs")),
+            "cs" | "csharp" => {
+                if project_kind == "unity" {
+                    Some(format!("Assets/Scripts/Script{idx}.cs"))
+                } else {
+                    Some(format!("Script{idx}.cs"))
+                }
+            }
             "py" | "python" => Some(format!("script_{idx}.py")),
             "css" => Some(format!("styles_{idx}.css")),
             "sql" => Some(format!("query_{idx}.sql")),
+            "json" => Some(format!("config_{idx}.json")),
+            "toml" => Some(format!("config_{idx}.toml")),
+            "yaml" | "yml" => Some(format!("config_{idx}.yaml")),
+            "sh" | "bash" => Some(format!("script_{idx}.sh")),
+            "swift" => Some(format!("Sources/Module{idx}.swift")),
             _ => None,
         };
 
@@ -190,9 +402,28 @@ fn summarize_for_voice(answer: &str, lang: &str) -> String {
     }
 }
 
-/// Real opt-in project verification: detects Cargo.toml or package.json in the authorized
-/// workspace and runs a real compiler/build check (`cargo check` or `npm run build`),
-/// returning the real exit code and output (never LLM self-approval).
+fn has_dotnet_project(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.ends_with(".sln") || name.ends_with(".csproj") {
+            return true;
+        }
+    }
+    false
+}
+
+fn binary_exists_in_enriched_path(bin: &str) -> bool {
+    enriched_path()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .any(|d| Path::new(d).join(bin).is_file())
+}
+
+/// Real opt-in project verification: detects Cargo.toml, package.json, or Unity .sln/.csproj
+/// in the authorized workspace and runs a real compiler/build check, returning the real exit code.
 pub async fn verify_workspace_project(
     workspace: &str,
     cancel: CancelSignal,
@@ -212,9 +443,23 @@ pub async fn verify_workspace_project(
             vec!["run".to_string(), "build".to_string()],
             "npm run build".to_string(),
         )
+    } else if root.join("Assets").is_dir() && root.join("ProjectSettings").is_dir() {
+        if has_dotnet_project(&root) && binary_exists_in_enriched_path("dotnet") {
+            (
+                "dotnet",
+                vec!["build".to_string(), "--nologo".to_string()],
+                "dotnet build --nologo".to_string(),
+            )
+        } else {
+            return Err(
+                "Unity project detected, but no local .sln/.csproj + dotnet SDK found. Compile via Unity Editor or a connected Unity MCP server."
+                    .to_string(),
+            );
+        }
     } else {
         return Err(
-            "No Cargo.toml or package.json found in the active workspace to verify.".to_string(),
+            "No Cargo.toml, package.json, or buildable Unity .sln found in the active workspace to verify."
+                .to_string(),
         );
     };
 
@@ -255,9 +500,156 @@ pub async fn verify_workspace_project(
     })
 }
 
+fn format_mcp_tools_for_prompt(entries: &[(String, Vec<McpToolInfo>)]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\nCONNECTED MCP TOOLS (Optional: to call a tool, output ONLY a fenced ```mcp_tool block with JSON {\"server\":\"<id>\",\"tool\":\"<name>\",\"arguments\":{...}}):\n",
+    );
+    let mut count = 0usize;
+    for (server_id, tools) in entries {
+        for t in tools {
+            if count >= MAX_MCP_TOOLS_IN_PROMPT || out.len() >= MAX_MCP_SCHEMA_BYTES {
+                break;
+            }
+            let desc: String = t.description.chars().take(120).collect();
+            let line = format!("- server=\"{server_id}\" tool=\"{}\": {desc}\n", t.name);
+            if out.len() + line.len() > MAX_MCP_SCHEMA_BYTES {
+                break;
+            }
+            out.push_str(&line);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        String::new()
+    } else {
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_execute_mcp_tool<FEmit>(
+    run_id: &str,
+    lane: Lane,
+    response_text: &str,
+    calls_used: &mut usize,
+    mcp: &Arc<McpManager>,
+    approvals: &Arc<McpApprovalHub>,
+    cancel: &CancelSignal,
+    emit: &FEmit,
+) -> Result<Option<String>, String>
+where
+    FEmit: Fn(EngineEvent) + Send + Sync + Clone + 'static,
+{
+    let Some((server_id, tool_name, args)) = parse_mcp_tool_request(response_text) else {
+        return Ok(None);
+    };
+    if *calls_used >= MAX_MCP_CALLS_PER_RUN {
+        return Ok(Some(format!(
+            "[MCP LIMIT REACHED: maximum {MAX_MCP_CALLS_PER_RUN} tool calls per run. Proceed without calling more tools.]"
+        )));
+    }
+    *calls_used += 1;
+
+    let call_id = format!("mcp-{}", &Uuid::new_v4().to_string()[..8]);
+    let saved_servers = load_mcp_servers();
+    let persisted_cfg = saved_servers.into_iter().find(|s| s.id == server_id);
+    let live_cfg = mcp.connected_config(&server_id).await;
+    let effective_cfg = persisted_cfg.or(live_cfg);
+
+    let auto_ok = effective_cfg
+        .as_ref()
+        .is_some_and(|c| is_tool_auto_approved(c, &tool_name));
+
+    let approved = if auto_ok {
+        emit(EngineEvent::BrainLog {
+            run_id: run_id.to_string(),
+            lane: lane.clone(),
+            ts: now_hms(),
+            text: format!("Auto-approved MCP tool {server_id}:{tool_name} via explicit allowlist"),
+        });
+        true
+    } else {
+        emit(EngineEvent::McpToolProposed {
+            run_id: run_id.to_string(),
+            call_id: call_id.clone(),
+            server_id: server_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments_json: serde_json::to_string_pretty(&args).unwrap_or_else(|_| "{}".into()),
+        });
+        approvals
+            .wait_for_approval(run_id, &call_id, cancel.clone(), MCP_APPROVAL_TIMEOUT)
+            .await?
+    };
+
+    if !approved {
+        let msg =
+            format!("User declined MCP tool call {server_id}:{tool_name}. Continue without it.");
+        emit(EngineEvent::McpToolResult {
+            run_id: run_id.to_string(),
+            call_id,
+            server_id,
+            tool_name,
+            is_error: true,
+            output: msg.clone(),
+        });
+        return Ok(Some(msg));
+    }
+
+    match mcp.call_tool(&server_id, &tool_name, args).await {
+        Ok(res) => {
+            emit(EngineEvent::McpToolResult {
+                run_id: run_id.to_string(),
+                call_id,
+                server_id: res.server_id.clone(),
+                tool_name: res.tool_name.clone(),
+                is_error: res.is_error,
+                output: res.output.clone(),
+            });
+            Ok(Some(format!(
+                "[MCP TOOL RESULT {server_id}:{tool_name} (is_error={})]:\n{}",
+                res.is_error, res.output
+            )))
+        }
+        Err(err) => {
+            emit(EngineEvent::McpToolResult {
+                run_id: run_id.to_string(),
+                call_id,
+                server_id,
+                tool_name,
+                is_error: true,
+                output: err.clone(),
+            });
+            Ok(Some(format!("[MCP TOOL ERROR]: {err}")))
+        }
+    }
+}
+
 pub async fn execute_run<FEmit>(
     req: RunRequest,
     cancel: CancelSignal,
+    emit: FEmit,
+) -> Result<String, String>
+where
+    FEmit: Fn(EngineEvent) + Send + Sync + Clone + 'static,
+{
+    execute_run_with_mcp(
+        req,
+        cancel,
+        Arc::new(McpManager::new()),
+        Arc::new(McpApprovalHub::new()),
+        emit,
+    )
+    .await
+}
+
+pub async fn execute_run_with_mcp<FEmit>(
+    req: RunRequest,
+    cancel: CancelSignal,
+    mcp: Arc<McpManager>,
+    approvals: Arc<McpApprovalHub>,
     emit: FEmit,
 ) -> Result<String, String>
 where
@@ -268,115 +660,143 @@ where
     let use_swarm = should_use_swarm(&req);
     let is_tr = req.lang == "tr";
 
-    // Handle direct CLI agent override (e.g. cli:opencode / cli:claude)
-    if let Some(pref) = req.preferred_model.as_deref() {
-        if pref.starts_with("cli:") {
-            emit(EngineEvent::RunStarted {
-                run_id: req.run_id.clone(),
-                resolved_strategy: "local_cli".to_string(),
-                primary_model: pref.to_string(),
-            });
-            let step_id = "step-cli".to_string();
-            emit(EngineEvent::BrainStep {
-                run_id: req.run_id.clone(),
-                step: BrainStepStatus {
-                    id: step_id.clone(),
-                    lane: Lane::Build,
-                    title: format!("CLI Agent ({pref})"),
-                    model: pref.to_string(),
-                    status: "RUNNING".to_string(),
-                    summary: if is_tr {
-                        "Harici CLI aracı çalıştırılıyor (bulut API kullanabilir)..."
-                    } else {
-                        "Running CLI agent (may send context to external API)..."
-                    }
-                    .to_string(),
-                    detail: String::new(),
-                    elapsed_ms: 0,
-                },
-            });
+    let project_env = req
+        .workspace_path
+        .as_deref()
+        .and_then(|w| detect_project_environment(w).ok());
+    let project_kind = project_env
+        .as_ref()
+        .map(|e| e.kind.as_str())
+        .unwrap_or("generic");
+    let project_banner = match &project_env {
+        Some(env) if env.kind == "unity" => format!(
+            "\n\nPROJECT CONTEXT: Unity project (Editor: {}). Prefer Assets/Scripts/<Name>.cs paths for C# MonoBehaviour scripts.\n",
+            env.unity_version.as_deref().unwrap_or("unknown")
+        ),
+        Some(env) if env.kind != "generic" => {
+            format!("\n\nPROJECT CONTEXT: {} workspace.\n", env.kind)
+        }
+        _ => String::new(),
+    };
 
-            let emit_clone = emit.clone();
-            let run_id_clone = req.run_id.clone();
-            let res = run_local_cli(
-                pref,
-                &req.prompt,
-                req.workspace_path.as_deref(),
-                cancel.clone(),
-                move |line, is_stderr| {
-                    if is_stderr {
-                        emit_clone(EngineEvent::BrainLog {
-                            run_id: run_id_clone.clone(),
-                            lane: Lane::Build,
-                            ts: now_hms(),
-                            text: format!("[stderr] {line}"),
-                        });
-                    } else {
-                        emit_clone(EngineEvent::ChatDelta {
-                            run_id: run_id_clone.clone(),
-                            delta: format!("{line}\n"),
-                        });
-                    }
-                },
-            )
-            .await;
+    let attached_ctx = req
+        .workspace_path
+        .as_deref()
+        .map(|ws| load_attached_context(ws, &req.attached_files))
+        .unwrap_or_default();
 
-            match res {
-                Ok(out) => {
-                    if !out.cancelled {
-                        for art in extract_artifacts(&out.stdout) {
-                            emit(EngineEvent::ArtifactReady {
-                                run_id: req.run_id.clone(),
-                                artifact: art,
+    // Handle direct CLI agent override ONLY when stage_models.builder is not separately configured
+    if req.stage_models.builder.is_none() {
+        if let Some(pref) = req.preferred_model.as_deref() {
+            if pref.starts_with("cli:") {
+                emit(EngineEvent::RunStarted {
+                    run_id: req.run_id.clone(),
+                    resolved_strategy: "local_cli".to_string(),
+                    primary_model: pref.to_string(),
+                });
+                let step_id = "step-cli".to_string();
+                emit(EngineEvent::BrainStep {
+                    run_id: req.run_id.clone(),
+                    step: BrainStepStatus {
+                        id: step_id.clone(),
+                        lane: Lane::Build,
+                        title: format!("CLI Agent ({pref})"),
+                        model: pref.to_string(),
+                        status: "RUNNING".to_string(),
+                        summary: if is_tr {
+                            "Harici CLI aracı çalıştırılıyor (bulut API / doğrudan dosya yazımı kullanabilir)..."
+                        } else {
+                            "Running external CLI agent (may use cloud API & edit workspace files directly)..."
+                        }
+                        .to_string(),
+                        detail: String::new(),
+                        elapsed_ms: 0,
+                    },
+                });
+
+                let cli_prompt = format!("{}{}{}", req.prompt, project_banner, attached_ctx);
+                let emit_clone = emit.clone();
+                let run_id_clone = req.run_id.clone();
+                let res = run_local_cli(
+                    pref,
+                    &cli_prompt,
+                    req.workspace_path.as_deref(),
+                    cancel.clone(),
+                    move |line, is_stderr| {
+                        if is_stderr {
+                            emit_clone(EngineEvent::BrainLog {
+                                run_id: run_id_clone.clone(),
+                                lane: Lane::Build,
+                                ts: now_hms(),
+                                text: format!("[stderr] {line}"),
+                            });
+                        } else {
+                            emit_clone(EngineEvent::ChatDelta {
+                                run_id: run_id_clone.clone(),
+                                delta: format!("{line}\n"),
                             });
                         }
-                    }
-                    emit(EngineEvent::BrainStep {
-                        run_id: req.run_id.clone(),
-                        step: BrainStepStatus {
-                            id: step_id,
-                            lane: Lane::Build,
-                            title: format!("CLI Agent ({pref})"),
-                            model: pref.to_string(),
-                            status: if out.cancelled { "SKIPPED" } else { "DONE" }.to_string(),
-                            summary: if out.cancelled {
-                                if is_tr {
-                                    "İptal edildi"
-                                } else {
-                                    "Cancelled"
-                                }
-                            } else if is_tr {
-                                "Tamamlandı (exit 0)"
-                            } else {
-                                "Completed (exit 0)"
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(out) => {
+                        if !out.cancelled {
+                            for art in extract_artifacts_for_project(&out.stdout, project_kind) {
+                                emit(EngineEvent::ArtifactReady {
+                                    run_id: req.run_id.clone(),
+                                    artifact: art,
+                                });
                             }
-                            .to_string(),
-                            detail: out.stdout.chars().take(1200).collect(),
+                        }
+                        emit(EngineEvent::BrainStep {
+                            run_id: req.run_id.clone(),
+                            step: BrainStepStatus {
+                                id: step_id,
+                                lane: Lane::Build,
+                                title: format!("CLI Agent ({pref})"),
+                                model: pref.to_string(),
+                                status: if out.cancelled { "SKIPPED" } else { "DONE" }.to_string(),
+                                summary: if out.cancelled {
+                                    if is_tr {
+                                        "İptal edildi"
+                                    } else {
+                                        "Cancelled"
+                                    }
+                                } else if is_tr {
+                                    "Tamamlandı (exit 0)"
+                                } else {
+                                    "Completed (exit 0)"
+                                }
+                                .to_string(),
+                                detail: out.stdout.chars().take(1200).collect(),
+                                elapsed_ms: run_start.elapsed().as_millis() as u64,
+                            },
+                        });
+                        emit(EngineEvent::RunFinished {
+                            run_id: req.run_id.clone(),
                             elapsed_ms: run_start.elapsed().as_millis() as u64,
-                        },
-                    });
-                    emit(EngineEvent::RunFinished {
-                        run_id: req.run_id.clone(),
-                        elapsed_ms: run_start.elapsed().as_millis() as u64,
-                        cancelled: out.cancelled || cancel.is_cancelled(),
-                    });
-                    return Ok(out.stdout);
-                }
-                Err(err) => {
-                    emit(EngineEvent::BrainStep {
-                        run_id: req.run_id.clone(),
-                        step: BrainStepStatus {
-                            id: step_id,
-                            lane: Lane::Build,
-                            title: format!("CLI Agent ({pref})"),
-                            model: pref.to_string(),
-                            status: "ERROR".to_string(),
-                            summary: err.clone(),
-                            detail: err.clone(),
-                            elapsed_ms: run_start.elapsed().as_millis() as u64,
-                        },
-                    });
-                    return Err(err);
+                            cancelled: out.cancelled || cancel.is_cancelled(),
+                        });
+                        return Ok(out.stdout);
+                    }
+                    Err(err) => {
+                        emit(EngineEvent::BrainStep {
+                            run_id: req.run_id.clone(),
+                            step: BrainStepStatus {
+                                id: step_id,
+                                lane: Lane::Build,
+                                title: format!("CLI Agent ({pref})"),
+                                model: pref.to_string(),
+                                status: "ERROR".to_string(),
+                                summary: err.clone(),
+                                detail: err.clone(),
+                                elapsed_ms: run_start.elapsed().as_millis() as u64,
+                            },
+                        });
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -406,12 +826,16 @@ where
         return Ok(msg.to_string());
     }
 
-    let (fast_model, critic_model) = pick_models(
+    let (planner_model, critic_model, builder_model) = resolve_stage_models(
         &snapshot.ollama_models,
         req.preferred_model.as_deref(),
+        &req.stage_models,
         snapshot.memory_gb,
     );
-    let resolved_name = if req.strategy == RunStrategy::Vibecoder {
+
+    let resolved_name = if req.execution_mode == ExecutionMode::WorkspaceAutonomous {
+        "workspace_autonomous"
+    } else if req.strategy == RunStrategy::Vibecoder {
         "vibecoder_pipeline"
     } else if use_swarm {
         "staged_pipeline"
@@ -422,7 +846,7 @@ where
     emit(EngineEvent::RunStarted {
         run_id: req.run_id.clone(),
         resolved_strategy: resolved_name.to_string(),
-        primary_model: fast_model.clone(),
+        primary_model: builder_model.clone(),
     });
 
     let lang_directive = if is_tr {
@@ -445,9 +869,9 @@ where
                     "Direct Local Reply"
                 }
                 .to_string(),
-                model: fast_model.clone(),
+                model: planner_model.clone(),
                 status: "RUNNING".to_string(),
-                summary: fast_model.clone(),
+                summary: planner_model.clone(),
                 detail: String::new(),
                 elapsed_ms: 0,
             },
@@ -468,13 +892,13 @@ where
         }
         msgs.push(OllamaMessage {
             role: "user".to_string(),
-            content: req.prompt.clone(),
+            content: format!("{}{}{}", req.prompt, project_banner, attached_ctx),
         });
 
         let emit_c = emit.clone();
         let run_id_c = req.run_id.clone();
         let out = stream_chat(
-            &fast_model,
+            &planner_model,
             msgs,
             false,
             cancel.clone(),
@@ -497,7 +921,7 @@ where
             return Ok(out.content);
         }
 
-        for art in extract_artifacts(&out.content) {
+        for art in extract_artifacts_for_project(&out.content, project_kind) {
             emit(EngineEvent::ArtifactReady {
                 run_id: req.run_id.clone(),
                 artifact: art,
@@ -515,9 +939,9 @@ where
                     "Direct Local Reply"
                 }
                 .to_string(),
-                model: fast_model.clone(),
+                model: planner_model.clone(),
                 status: "DONE".to_string(),
-                summary: format!("{fast_model} · {:.1}s", t0.elapsed().as_secs_f32()),
+                summary: format!("{planner_model} · {:.1}s", t0.elapsed().as_secs_f32()),
                 detail: out.content.chars().take(600).collect(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
             },
@@ -539,11 +963,18 @@ where
     }
 
     // =========================================================================
-    // STAGED BACKGROUND PIPELINE: PLAN -> CRITIC -> BUILD -> FORMAT CHECK
+    // STAGED PIPELINE + BOUNDED INTER-AGENT LOOP + MID-RUN MCP TOOLS
     // =========================================================================
     let recent_ctx = format_recent_context(&req.history);
+    let connected_mcp = mcp.connected_tools_for(&req.enabled_mcp_servers).await;
+    let mcp_prompt_pairs: Vec<(String, Vec<McpToolInfo>)> = connected_mcp
+        .into_iter()
+        .map(|(cfg, tools)| (cfg.id, tools))
+        .collect();
+    let mcp_tools_prompt = format_mcp_tools_for_prompt(&mcp_prompt_pairs);
+    let mut mcp_calls_used = 0usize;
 
-    // STEP 1: BACKGROUND PLANNER
+    // STEP 1: BACKGROUND PLANNER (supports up to 2 MCP lookup calls within run cap)
     let t_plan = Instant::now();
     emit(EngineEvent::BrainStep {
         run_id: req.run_id.clone(),
@@ -556,12 +987,12 @@ where
                 "Planner Agent"
             }
             .to_string(),
-            model: fast_model.clone(),
+            model: planner_model.clone(),
             status: "RUNNING".to_string(),
             summary: if is_tr {
-                "Arka planda strateji ve adımlar çıkarılıyor..."
+                "Arka planda strateji ve dosya planı çıkarılıyor..."
             } else {
-                "Drafting structure & steps in background..."
+                "Drafting architecture & file plan..."
             }
             .to_string(),
             detail: String::new(),
@@ -573,47 +1004,77 @@ where
         lane: Lane::Plan,
         ts: now_hms(),
         text: format!(
-            "Planner ({fast_model}) started for [{}]",
+            "Planner ({planner_model}) started for [{}]",
             req.profession_name
         ),
     });
 
-    let plan_msgs = vec![
+    let mut plan_msgs = vec![
         OllamaMessage {
             role: "system".to_string(),
             content: format!(
-                "You are a concise background Planner Agent for role '{}'. Output ONLY 4 crisp bullet points: goal, structure/files, key risks, and output format. Max 90 words. {}",
-                req.profession_name, lang_directive
+                "You are a concise background Planner Agent for role '{}'. Output ONLY 4 crisp bullet points: goal, exact file paths to create/edit, key risks, and output format. Max 110 words. {}{}",
+                req.profession_name, lang_directive, mcp_tools_prompt
             ),
         },
         OllamaMessage {
             role: "user".to_string(),
-            content: format!("{}{}", req.prompt, recent_ctx),
+            content: format!(
+                "{}{}{}{}",
+                req.prompt, project_banner, attached_ctx, recent_ctx
+            ),
         },
     ];
 
-    let plan_out = stream_chat(
-        &fast_model,
-        plan_msgs,
-        false,
-        cancel.clone(),
-        |_| {},
-        |_| {},
-    )
-    .await?;
-
-    if cancel.is_cancelled() {
-        emit(EngineEvent::RunFinished {
-            run_id: req.run_id.clone(),
-            elapsed_ms: run_start.elapsed().as_millis() as u64,
-            cancelled: true,
-        });
-        return Ok(String::new());
+    let mut plan_content = String::new();
+    for _ in 0..3 {
+        let plan_out = stream_chat(
+            &planner_model,
+            plan_msgs.clone(),
+            false,
+            cancel.clone(),
+            |_| {},
+            |_| {},
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            emit(EngineEvent::RunFinished {
+                run_id: req.run_id.clone(),
+                elapsed_ms: run_start.elapsed().as_millis() as u64,
+                cancelled: true,
+            });
+            return Ok(String::new());
+        }
+        plan_content = plan_out.content;
+        if let Some(tool_feedback) = maybe_execute_mcp_tool(
+            &req.run_id,
+            Lane::Plan,
+            &plan_content,
+            &mut mcp_calls_used,
+            &mcp,
+            &approvals,
+            &cancel,
+            &emit,
+        )
+        .await?
+        {
+            plan_msgs.push(OllamaMessage {
+                role: "assistant".to_string(),
+                content: plan_content.clone(),
+            });
+            plan_msgs.push(OllamaMessage {
+                role: "user".to_string(),
+                content: format!(
+                    "{tool_feedback}\n\nNow produce the concise 4-bullet implementation plan."
+                ),
+            });
+        } else {
+            break;
+        }
     }
 
     let plan_ms = t_plan.elapsed().as_millis() as u64;
-    let plan_first = plan_out
-        .content
+    let plan_first = plan_content
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("Plan ready")
@@ -633,21 +1094,19 @@ where
                 "Planner Agent"
             }
             .to_string(),
-            model: fast_model.clone(),
+            model: planner_model.clone(),
             status: "DONE".to_string(),
-            summary: plan_first,
-            detail: plan_out.content.clone(),
+            summary: plan_first.clone(),
+            detail: plan_content.clone(),
             elapsed_ms: plan_ms,
         },
     });
-    emit(EngineEvent::BrainLog {
+    emit(EngineEvent::AgentHandoff {
         run_id: req.run_id.clone(),
-        lane: Lane::Plan,
-        ts: now_hms(),
-        text: format!(
-            "Plan done ({:.1}s) → forwarded to Critic",
-            plan_ms as f32 / 1000.0
-        ),
+        from_lane: Lane::Plan,
+        to_lane: Lane::Think,
+        turn: 1,
+        summary: plan_first,
     });
 
     // STEP 2: BACKGROUND CRITIC
@@ -680,15 +1139,15 @@ where
         OllamaMessage {
             role: "system".to_string(),
             content: format!(
-                "You are a concise background Critic Agent. Given the request and Planner draft, output ONLY 3 concrete edge-case warnings or improvements. Max 75 words. {}",
+                "You are a concise background Critic Agent. Given the request and Planner draft, output ONLY 3 concrete edge-case warnings or improvements. Max 80 words. {}",
                 lang_directive
             ),
         },
         OllamaMessage {
             role: "user".to_string(),
             content: format!(
-                "REQUEST:\n{}{}\n\nPLANNER DRAFT:\n{}",
-                req.prompt, recent_ctx, plan_out.content
+                "REQUEST:\n{}{}{}{}\n\nPLANNER DRAFT:\n{}",
+                req.prompt, project_banner, attached_ctx, recent_ctx, plan_content
             ),
         },
     ];
@@ -736,93 +1195,393 @@ where
             .to_string(),
             model: critic_model.clone(),
             status: "DONE".to_string(),
-            summary: critic_first,
+            summary: critic_first.clone(),
             detail: critic_out.content.clone(),
             elapsed_ms: think_ms,
         },
     });
-    emit(EngineEvent::BrainLog {
+    emit(EngineEvent::AgentHandoff {
         run_id: req.run_id.clone(),
-        lane: Lane::Think,
-        ts: now_hms(),
-        text: format!(
-            "Critic ({critic_model}) done ({:.1}s) → forwarded to Builder",
-            think_ms as f32 / 1000.0
-        ),
+        from_lane: Lane::Think,
+        to_lane: Lane::Build,
+        turn: 1,
+        summary: critic_first,
     });
 
-    // STEP 3: BUILDER / VIBECODER (streams LIVE straight into the Calm Chat foreground)
+    // STEP 3: BUILDER (Local Ollama OR External CLI as Builder, with bounded refinement loop)
     let t_build = Instant::now();
     let is_vibe = req.strategy == RunStrategy::Vibecoder;
-    emit(EngineEvent::BrainStep {
-        run_id: req.run_id.clone(),
-        step: BrainStepStatus {
-            id: "build".to_string(),
-            lane: Lane::Build,
-            title: if is_vibe {
-                "Vibecoder Builder"
-            } else if is_tr {
-                "Üretim Ajanı"
+    let max_turns = req
+        .max_turns
+        .unwrap_or(
+            if req.execution_mode == ExecutionMode::WorkspaceAutonomous {
+                2
             } else {
-                "Builder Agent"
-            }
-            .to_string(),
-            model: fast_model.clone(),
-            status: "RUNNING".to_string(),
-            summary: if is_tr {
-                "Nihai çözüm canlı üretiliyor..."
-            } else {
-                "Streaming final solution to chat..."
-            }
-            .to_string(),
-            detail: String::new(),
-            elapsed_ms: 0,
-        },
-    });
+                1
+            },
+        )
+        .clamp(1, MAX_AUTONOMOUS_TURNS);
 
-    let vibecoder_extra = if is_vibe {
-        "VIBECODER MODE ACTIVE: When building any UI, game, calculator, dashboard, or interactive tool, include ONE complete, self-contained, immediately runnable ```html index.html``` code block with inline CSS + JS and ZERO external CDN links so the sandboxed offline preview renders cleanly. Keep prose concise."
-    } else {
-        "Deliver a crisp, structured, immediately usable final answer incorporating the Planner's structure and Critic's safeguards. Avoid filler."
-    };
+    let mut final_content = String::new();
+    let mut final_artifacts: Vec<VibecoderArtifact> = Vec::new();
+    let mut run_batch_id: Option<String> = None;
 
-    let mut build_msgs = vec![OllamaMessage {
-        role: "system".to_string(),
-        content: format!(
-            "{} Role: {}. {} {}",
-            req.profession_role_prompt, req.profession_name, vibecoder_extra, lang_directive
-        ),
-    }];
-    for h in req.history.iter().rev().take(4).rev() {
-        build_msgs.push(OllamaMessage {
-            role: h.role.clone(),
-            content: h.content.clone(),
+    if builder_model.starts_with("cli:") {
+        emit(EngineEvent::BrainStep {
+            run_id: req.run_id.clone(),
+            step: BrainStepStatus {
+                id: "build".to_string(),
+                lane: Lane::Build,
+                title: format!("CLI Builder ({builder_model})"),
+                model: builder_model.clone(),
+                status: "RUNNING".to_string(),
+                summary: if is_tr {
+                    "Plan ve kritik harici CLI üreticisine aktarıldı..."
+                } else {
+                    "Handed plan & critique to external CLI Builder..."
+                }
+                .to_string(),
+                detail: String::new(),
+                elapsed_ms: 0,
+            },
         });
-    }
-    build_msgs.push(OllamaMessage {
-        role: "user".to_string(),
-        content: format!(
-            "USER REQUEST:\n{}\n\n[BACKGROUND PLANNER]:\n{}\n\n[BACKGROUND CRITIC NOTES]:\n{}\n\nWrite the clean final response directly for the user.",
-            req.prompt, plan_out.content, critic_out.content
-        ),
-    });
 
-    let emit_b = emit.clone();
-    let run_id_b = req.run_id.clone();
-    let build_out = stream_chat(
-        &fast_model,
-        build_msgs,
-        false,
-        cancel.clone(),
-        move |delta| {
-            emit_b(EngineEvent::ChatDelta {
-                run_id: run_id_b.clone(),
-                delta: delta.to_string(),
+        let cli_brief = format!(
+            "USER REQUEST:\n{}{}{}\n\n[LOCAL PLANNER]:\n{}\n\n[LOCAL CRITIC]:\n{}\n\nImplement the solution cleanly.",
+            req.prompt, project_banner, attached_ctx, plan_content, critic_out.content
+        );
+        let emit_c = emit.clone();
+        let run_id_c = req.run_id.clone();
+        let cli_out = run_local_cli(
+            &builder_model,
+            &cli_brief,
+            req.workspace_path.as_deref(),
+            cancel.clone(),
+            move |line, is_stderr| {
+                if is_stderr {
+                    emit_c(EngineEvent::BrainLog {
+                        run_id: run_id_c.clone(),
+                        lane: Lane::Build,
+                        ts: now_hms(),
+                        text: format!("[stderr] {line}"),
+                    });
+                } else {
+                    emit_c(EngineEvent::ChatDelta {
+                        run_id: run_id_c.clone(),
+                        delta: format!("{line}\n"),
+                    });
+                }
+            },
+        )
+        .await?;
+
+        final_content = cli_out.stdout;
+        final_artifacts = extract_artifacts_for_project(&final_content, project_kind);
+    } else {
+        let vibecoder_extra = if is_vibe {
+            "VIBECODER MODE ACTIVE: When building any UI/interactive tool, include ONE self-contained runnable ```html index.html``` block with inline CSS+JS and zero external CDNs. For project code edits, always include explicit relative paths on fenced blocks (e.g. ```rust src/main.rs or ```csharp Assets/Scripts/Player.cs)."
+        } else {
+            "Deliver a crisp, structured solution incorporating Planner & Critic notes. Whenever outputting project files, put the relative path right after the language tag on the code fence (e.g. ```ts src/foo.ts or ```csharp Assets/Scripts/Player.cs)."
+        };
+
+        let mut feedback_notes = String::new();
+        for turn in 1..=max_turns {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let step_id = if turn == 1 {
+                "build".to_string()
+            } else {
+                format!("build-turn-{turn}")
+            };
+            emit(EngineEvent::BrainStep {
+                run_id: req.run_id.clone(),
+                step: BrainStepStatus {
+                    id: step_id.clone(),
+                    lane: Lane::Build,
+                    title: if is_vibe {
+                        format!("Vibecoder Builder (T{turn}/{max_turns})")
+                    } else if is_tr {
+                        format!("Üretim Ajanı (Tur {turn}/{max_turns})")
+                    } else {
+                        format!("Builder Agent (Turn {turn}/{max_turns})")
+                    },
+                    model: builder_model.clone(),
+                    status: "RUNNING".to_string(),
+                    summary: if is_tr {
+                        "Çözüm ve dosya çıktıları üretiliyor..."
+                    } else {
+                        "Generating solution & file artifacts..."
+                    }
+                    .to_string(),
+                    detail: String::new(),
+                    elapsed_ms: 0,
+                },
             });
-        },
-        |_| {},
-    )
-    .await?;
+
+            let mut build_msgs = vec![OllamaMessage {
+                role: "system".to_string(),
+                content: format!(
+                    "{} Role: {}. {} {}{}",
+                    req.profession_role_prompt,
+                    req.profession_name,
+                    vibecoder_extra,
+                    lang_directive,
+                    mcp_tools_prompt
+                ),
+            }];
+            for h in req.history.iter().rev().take(4).rev() {
+                build_msgs.push(OllamaMessage {
+                    role: h.role.clone(),
+                    content: h.content.clone(),
+                });
+            }
+            build_msgs.push(OllamaMessage {
+                role: "user".to_string(),
+                content: format!(
+                    "USER REQUEST:\n{}{}{}\n\n[BACKGROUND PLANNER]:\n{}\n\n[BACKGROUND CRITIC NOTES]:\n{}{}\n\nWrite the clean final response directly for the user.",
+                    req.prompt, project_banner, attached_ctx, plan_content, critic_out.content, feedback_notes
+                ),
+            });
+
+            // Allow up to 2 mid-run MCP calls per Builder turn within the global 6-call cap.
+            let mut turn_content = String::new();
+            for mcp_hop in 0..3 {
+                let emit_b = emit.clone();
+                let run_id_b = req.run_id.clone();
+                let stream_to_chat = turn == 1 && mcp_hop == 0;
+                let out = stream_chat(
+                    &builder_model,
+                    build_msgs.clone(),
+                    false,
+                    cancel.clone(),
+                    move |delta| {
+                        if stream_to_chat {
+                            emit_b(EngineEvent::ChatDelta {
+                                run_id: run_id_b.clone(),
+                                delta: delta.to_string(),
+                            });
+                        }
+                    },
+                    |_| {},
+                )
+                .await?;
+
+                if cancel.is_cancelled() {
+                    turn_content = out.content;
+                    break;
+                }
+                turn_content = out.content;
+
+                if let Some(tool_feedback) = maybe_execute_mcp_tool(
+                    &req.run_id,
+                    Lane::Build,
+                    &turn_content,
+                    &mut mcp_calls_used,
+                    &mcp,
+                    &approvals,
+                    &cancel,
+                    &emit,
+                )
+                .await?
+                {
+                    build_msgs.push(OllamaMessage {
+                        role: "assistant".to_string(),
+                        content: turn_content.clone(),
+                    });
+                    build_msgs.push(OllamaMessage {
+                        role: "user".to_string(),
+                        content: format!(
+                            "{tool_feedback}\n\nNow produce the complete updated response using this tool output."
+                        ),
+                    });
+                } else {
+                    if !stream_to_chat && !turn_content.is_empty() {
+                        emit(EngineEvent::ChatDelta {
+                            run_id: req.run_id.clone(),
+                            delta: format!(
+                                "\n\n---\n### Refinement (Turn {turn})\n\n{turn_content}"
+                            ),
+                        });
+                    }
+                    break;
+                }
+            }
+
+            final_content = turn_content;
+            final_artifacts = extract_artifacts_for_project(&final_content, project_kind);
+
+            emit(EngineEvent::BrainStep {
+                run_id: req.run_id.clone(),
+                step: BrainStepStatus {
+                    id: step_id,
+                    lane: Lane::Build,
+                    title: if is_vibe {
+                        format!("Vibecoder Builder (T{turn}/{max_turns})")
+                    } else if is_tr {
+                        format!("Üretim Ajanı (Tur {turn}/{max_turns})")
+                    } else {
+                        format!("Builder Agent (Turn {turn}/{max_turns})")
+                    },
+                    model: builder_model.clone(),
+                    status: "DONE".to_string(),
+                    summary: format!(
+                        "{} block(s) · {:.1}s",
+                        final_artifacts.len(),
+                        t_build.elapsed().as_secs_f32()
+                    ),
+                    detail: format!(
+                        "Produced {} chars, {} code block(s).",
+                        final_content.len(),
+                        final_artifacts.len()
+                    ),
+                    elapsed_ms: t_build.elapsed().as_millis() as u64,
+                },
+            });
+
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            // Optional in-memory Critic refinement pass before writing to disk.
+            if turn < max_turns && !req.auto_build_check_confirmed {
+                let review_msgs = vec![
+                    OllamaMessage {
+                        role: "system".to_string(),
+                        content: "You are a strict Code Critic. If the Builder output has critical bugs, missing imports, or broken syntax, reply starting with 'FIX:' followed by max 3 concise fixes. Otherwise reply ONLY 'PASS'.".to_string(),
+                    },
+                    OllamaMessage {
+                        role: "user".to_string(),
+                        content: format!(
+                            "REQUEST:\n{}\n\nBUILDER OUTPUT:\n{}",
+                            req.prompt,
+                            final_content.chars().take(6000).collect::<String>()
+                        ),
+                    },
+                ];
+                let rev = stream_chat(
+                    &critic_model,
+                    review_msgs,
+                    false,
+                    cancel.clone(),
+                    |_| {},
+                    |_| {},
+                )
+                .await?;
+                if rev.content.trim().to_uppercase().starts_with("FIX:") {
+                    emit(EngineEvent::AgentHandoff {
+                        run_id: req.run_id.clone(),
+                        from_lane: Lane::Think,
+                        to_lane: Lane::Build,
+                        turn: turn + 1,
+                        summary: rev.content.chars().take(120).collect(),
+                    });
+                    feedback_notes =
+                        format!("\n\n[CRITIC FIX REQUEST (Turn {turn})]:\n{}", rev.content);
+                    continue;
+                }
+            }
+
+            // WorkspaceAutonomous: write artifacts atomically under ONE run-level batch_id.
+            if req.execution_mode == ExecutionMode::WorkspaceAutonomous {
+                if let Some(ws) = req.workspace_path.as_deref() {
+                    let batch_items: Vec<BatchApplyItem> = final_artifacts
+                        .iter()
+                        .filter_map(|a| {
+                            a.file_path.as_ref().map(|p| BatchApplyItem {
+                                rel_path: p.clone(),
+                                content: a.content.clone(),
+                            })
+                        })
+                        .collect();
+
+                    if !batch_items.is_empty() {
+                        match apply_batch_with_checkpoints(
+                            ws,
+                            &batch_items,
+                            &format!("Autonomous Turn {turn}"),
+                            run_batch_id.as_deref(),
+                        ) {
+                            Ok((bid, recs)) => {
+                                run_batch_id = Some(bid.clone());
+                                let written: Vec<String> =
+                                    recs.into_iter().map(|r| r.file_path).collect();
+                                emit(EngineEvent::BatchApplied {
+                                    run_id: req.run_id.clone(),
+                                    batch_id: bid,
+                                    files: written,
+                                });
+                            }
+                            Err(err) => {
+                                emit(EngineEvent::BrainLog {
+                                    run_id: req.run_id.clone(),
+                                    lane: Lane::Build,
+                                    ts: now_hms(),
+                                    text: format!("Autonomous batch apply blocked: {err}"),
+                                });
+                                break;
+                            }
+                        }
+
+                        // Optional confirmed in-loop Build Check feeding real compiler errors back!
+                        if req.auto_build_check_confirmed {
+                            match verify_workspace_project(ws, cancel.clone()).await {
+                                Ok(v) if v.passed => {
+                                    emit(EngineEvent::BrainLog {
+                                        run_id: req.run_id.clone(),
+                                        lane: Lane::Verify,
+                                        ts: now_hms(),
+                                        text: format!(
+                                            "In-loop Build Check PASSED: {} ({}ms)",
+                                            v.command_display, v.elapsed_ms
+                                        ),
+                                    });
+                                    break;
+                                }
+                                Ok(v) if turn < max_turns => {
+                                    emit(EngineEvent::AgentHandoff {
+                                        run_id: req.run_id.clone(),
+                                        from_lane: Lane::Verify,
+                                        to_lane: Lane::Build,
+                                        turn: turn + 1,
+                                        summary: format!(
+                                            "{} failed (exit {}) — fixing",
+                                            v.command_display, v.exit_code
+                                        ),
+                                    });
+                                    feedback_notes = format!(
+                                        "\n\n[BUILD CHECK FAILED — {} (exit {})]:\n{}\nFix all compiler/build errors cleanly.",
+                                        v.command_display, v.exit_code, v.output
+                                    );
+                                    continue;
+                                }
+                                Ok(v) => {
+                                    emit(EngineEvent::BrainLog {
+                                        run_id: req.run_id.clone(),
+                                        lane: Lane::Verify,
+                                        ts: now_hms(),
+                                        text: format!(
+                                            "In-loop Build Check FAILED on final turn: {} (exit {})",
+                                            v.command_display, v.exit_code
+                                        ),
+                                    });
+                                }
+                                Err(err) => {
+                                    emit(EngineEvent::BrainLog {
+                                        run_id: req.run_id.clone(),
+                                        lane: Lane::Verify,
+                                        ts: now_hms(),
+                                        text: format!("In-loop Build Check skipped: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
 
     if cancel.is_cancelled() {
         emit(EngineEvent::RunFinished {
@@ -830,51 +1589,20 @@ where
             elapsed_ms: run_start.elapsed().as_millis() as u64,
             cancelled: true,
         });
-        return Ok(build_out.content);
+        return Ok(final_content);
     }
 
-    let build_ms = t_build.elapsed().as_millis() as u64;
-    let artifacts = extract_artifacts(&build_out.content);
-    let art_count = artifacts.len();
-    for art in artifacts {
+    let art_count = final_artifacts.len();
+    for art in final_artifacts {
         emit(EngineEvent::ArtifactReady {
             run_id: req.run_id.clone(),
             artifact: art,
         });
     }
 
-    emit(EngineEvent::BrainStep {
-        run_id: req.run_id.clone(),
-        step: BrainStepStatus {
-            id: "build".to_string(),
-            lane: Lane::Build,
-            title: if is_vibe {
-                "Vibecoder Builder"
-            } else if is_tr {
-                "Üretim Ajanı"
-            } else {
-                "Builder Agent"
-            }
-            .to_string(),
-            model: fast_model.clone(),
-            status: "DONE".to_string(),
-            summary: if art_count > 0 {
-                format!("{art_count} block(s) · {:.1}s", build_ms as f32 / 1000.0)
-            } else {
-                format!("{:.1}s", build_ms as f32 / 1000.0)
-            },
-            detail: format!(
-                "Produced {} chars, {} code block(s).",
-                build_out.content.len(),
-                art_count
-            ),
-            elapsed_ms: build_ms,
-        },
-    });
-
     // STEP 4: HONEST FORMAT CHECK (Explicitly NOT a compiler/test verification!)
-    let balanced_fences = build_out.content.matches("```").count().is_multiple_of(2);
-    let format_ok = !build_out.content.trim().is_empty() && balanced_fences;
+    let balanced_fences = final_content.matches("```").count().is_multiple_of(2);
+    let format_ok = !final_content.trim().is_empty() && balanced_fences;
     emit(EngineEvent::BrainStep {
         run_id: req.run_id.clone(),
         step: BrainStepStatus {
@@ -900,7 +1628,7 @@ where
                 "Unclosed markdown code fence (```) detected".to_string()
             },
             detail: format!(
-                "Balanced fences: {balanced_fences} | Code blocks extracted: {art_count} | For real compile/build verification, use 'Run Project Check' in Vibecoder."
+                "Balanced fences: {balanced_fences} | Code blocks extracted: {art_count} | MCP calls used: {mcp_calls_used}/{MAX_MCP_CALLS_PER_RUN} | For real compile verification, use Build Check."
             ),
             elapsed_ms: 1,
         },
@@ -908,7 +1636,7 @@ where
 
     // STEP 5: OPTIONAL VOICE BRIEFING
     if req.voice_enabled && !cancel.is_cancelled() {
-        let spoken = summarize_for_voice(&build_out.content, &req.lang);
+        let spoken = summarize_for_voice(&final_content, &req.lang);
         emit(EngineEvent::BrainStep {
             run_id: req.run_id.clone(),
             step: BrainStepStatus {
@@ -939,5 +1667,5 @@ where
         cancelled: cancel.is_cancelled(),
     });
 
-    Ok(build_out.content)
+    Ok(final_content)
 }
