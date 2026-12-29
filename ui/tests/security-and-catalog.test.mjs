@@ -302,3 +302,32 @@ test("v4Helpers behavioral tests: chat code-apply links real artifact id, preser
   assert.equal(helpers.filterPaletteCommands(cmds, "desktop unity").length, 1);
   assert.equal(helpers.filterPaletteCommands(cmds, "desktop unity")[0].id, "1");
 });
+
+test("Deferred minors polish: IME composition guards, modal non-stacking, ARIA listbox, Esc popover, detached HEAD, and diffLoading", () => {
+  const paletteSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "CommandPalette.tsx"),
+    "utf8"
+  );
+  assert.match(paletteSrc, /isComposing/);
+  assert.match(paletteSrc, /role="listbox"/);
+  assert.match(paletteSrc, /role="option"/);
+  assert.match(paletteSrc, /scrollIntoView/);
+
+  const pickerSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "ModelPickerPopover.tsx"),
+    "utf8"
+  );
+  assert.match(pickerSrc, /e\.key === "Escape"/);
+
+  const drawerSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  assert.match(drawerSrc, /diffLoading/);
+
+  const appSrc = readFileSync(path.join(uiRoot, "src", "App.tsx"), "utf8");
+  assert.match(appSrc, /isComposing/);
+  assert.match(appSrc, /gitStatus\.detached/);
+  assert.match(appSrc, /!sidebarOpen/);
+  assert.match(appSrc, /msg\.evalTokens\s*\|\|/);
+});

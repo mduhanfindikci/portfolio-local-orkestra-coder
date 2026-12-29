@@ -28,6 +28,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const isTr = lang === "tr";
 
   const filtered = useMemo(
@@ -47,6 +48,11 @@ export function CommandPalette({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[clampedIndex]?.scrollIntoView({ block: "nearest" });
+  }, [open, clampedIndex]);
 
   if (!open) return null;
 
@@ -81,6 +87,7 @@ export function CommandPalette({
               setSelectedIndex(0);
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 if (filtered.length > 0) {
@@ -113,7 +120,11 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div className="max-h-[58vh] overflow-y-auto p-1.5">
+        <div
+          role="listbox"
+          aria-label={isTr ? "Komut listesi" : "Commands list"}
+          className="max-h-[58vh] overflow-y-auto p-1.5"
+        >
           {filtered.length === 0 ? (
             <div className="px-3 py-8 text-center text-[12.5px] text-ink-muted">
               {isTr ? "Eşleşen komut bulunamadı." : "No matching commands."}
@@ -124,7 +135,12 @@ export function CommandPalette({
               return (
                 <button
                   key={cmd.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   type="button"
+                  role="option"
+                  aria-selected={active}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => executeAt(idx)}
                   className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors ${

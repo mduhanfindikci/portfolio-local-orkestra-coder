@@ -82,6 +82,7 @@ export interface ProjectEnvironment {
 export interface GitStatusSummary {
   isRepo: boolean;
   branch?: string | null;
+  detached: boolean;
   dirtyCount: number;
 }
 

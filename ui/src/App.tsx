@@ -464,16 +464,19 @@ export function App() {
   // Keyboard shortcuts: ⌘K (Command Palette), ⌘O (Workspace Switcher), ⌘E (Pipeline Drawer), G (Role Presets)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         setWorkspaceModalOpen(false);
+        setProfModalOpen(false);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
         e.preventDefault();
         setWorkspaceModalOpen((v) => !v);
         setPaletteOpen(false);
+        setProfModalOpen(false);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "e") {
@@ -488,6 +491,7 @@ export function App() {
         setAttachPickerOpen(false);
         return;
       }
+      if (paletteOpen || workspaceModalOpen || profModalOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key.toLowerCase() === "g") {
@@ -497,7 +501,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [paletteOpen, workspaceModalOpen, profModalOpen]);
 
   const handleSend = useCallback(
     async (
@@ -1131,16 +1135,20 @@ export function App() {
                 className="hidden items-center gap-1 rounded border border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary sm:inline-flex"
                 title={
                   gitStatus.dirtyCount > 0
-                    ? `${gitStatus.branch} (${gitStatus.dirtyCount} modified)`
-                    : `${gitStatus.branch} (clean)`
+                    ? `${gitStatus.detached ? `HEAD @ ${gitStatus.branch}` : gitStatus.branch} (${gitStatus.dirtyCount} ${lang === "tr" ? "değişiklik" : "changes"})`
+                    : `${gitStatus.detached ? `HEAD @ ${gitStatus.branch}` : gitStatus.branch} (${lang === "tr" ? "temiz" : "clean"})`
                 }
               >
-                <span className="max-w-[85px] truncate text-lane-build">
-                  {gitStatus.branch}
+                <span
+                  className={`max-w-[100px] truncate ${
+                    gitStatus.detached ? "text-lane-plan" : "text-lane-build"
+                  }`}
+                >
+                  {gitStatus.detached ? `HEAD@${gitStatus.branch}` : gitStatus.branch}
                 </span>
                 {gitStatus.dirtyCount > 0 && (
                   <span className="text-lane-plan">
-                    · {gitStatus.dirtyCount}M
+                    · {gitStatus.dirtyCount}Δ
                   </span>
                 )}
               </span>
@@ -1149,6 +1157,17 @@ export function App() {
               ⌘O
             </kbd>
           </button>
+
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={() => setProfModalOpen(true)}
+              className="hidden h-8 max-w-[140px] items-center gap-1 truncate rounded-lg border border-subtle bg-canvas px-2 text-[11.5px] font-medium text-ink-secondary hover:border-lane-plan/70 hover:text-ink-primary sm:flex"
+              title={`${t.professionsBtn} (G)`}
+            >
+              <span className="truncate">{activeProfession.name}</span>
+            </button>
+          )}
         </div>
 
         {/* Right Controls */}
@@ -1605,21 +1624,22 @@ export function App() {
                                         .join(" → ")}
                                     </span>
                                   )}
-                                  {(msg.tokensPerSec || msg.elapsedMs) && (
+                                  {(msg.tokensPerSec || msg.evalTokens || msg.elapsedMs) && (
                                     <span className="font-mono text-[11px] text-ink-muted">
                                       (
-                                      {msg.tokensPerSec
-                                        ? `${msg.tokensPerSec.toFixed(1)} tok/s`
-                                        : ""}
-                                      {msg.tokensPerSec && msg.evalTokens
-                                        ? ` · ${msg.evalTokens} tok`
-                                        : ""}
-                                      {msg.tokensPerSec && msg.elapsedMs
-                                        ? " · "
-                                        : ""}
-                                      {msg.elapsedMs
-                                        ? `${(msg.elapsedMs / 1000).toFixed(1)}s`
-                                        : ""}
+                                      {[
+                                        msg.tokensPerSec
+                                          ? `${msg.tokensPerSec.toFixed(1)} tok/s`
+                                          : null,
+                                        msg.evalTokens
+                                          ? `${msg.evalTokens} tok`
+                                          : null,
+                                        msg.elapsedMs
+                                          ? `${(msg.elapsedMs / 1000).toFixed(1)}s`
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ")}
                                       )
                                     </span>
                                   )}
@@ -1744,6 +1764,7 @@ export function App() {
                     <div className="space-y-1.5 rounded-lg border border-subtle bg-canvas p-1.5 font-mono text-[11px]">
                       <div className="flex items-center gap-2 border-b border-subtle pb-1.5">
                         <input
+                          autoFocus
                           type="text"
                           value={attachSearch}
                           onChange={(e) => setAttachSearch(e.target.value)}
@@ -1809,6 +1830,7 @@ export function App() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     handleSend();

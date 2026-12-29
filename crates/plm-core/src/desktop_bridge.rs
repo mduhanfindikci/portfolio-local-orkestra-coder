@@ -235,24 +235,28 @@ pub fn desktop_dir() -> Option<String> {
     }
 }
 
-fn read_git_head_branch(gitdir: &Path) -> Option<String> {
+fn read_git_head_branch(gitdir: &Path) -> (Option<String>, bool) {
     let head_path = gitdir.join("HEAD");
-    let meta = fs::symlink_metadata(&head_path).ok()?;
+    let Ok(meta) = fs::symlink_metadata(&head_path) else {
+        return (None, false);
+    };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
-        return None;
+        return (None, false);
     }
-    let raw = fs::read_to_string(&head_path).ok()?;
+    let Ok(raw) = fs::read_to_string(&head_path) else {
+        return (None, false);
+    };
     let trimmed = raw.trim();
     if let Some(ref_path) = trimmed.strip_prefix("ref:") {
         let r = ref_path.trim();
         let name = r.strip_prefix("refs/heads/").unwrap_or(r).trim();
         if !name.is_empty() {
-            return Some(name.to_string());
+            return (Some(name.to_string()), false);
         }
     } else if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Some(trimmed[..7].to_string());
+        return (Some(trimmed[..7].to_string()), true);
     }
-    None
+    (None, false)
 }
 
 fn git_config_is_safe(gitdir: &Path) -> bool {
@@ -330,14 +334,19 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
         return Ok(GitStatusSummary {
             is_repo: true,
             branch: None,
+            detached: false,
             dirty_count: 0,
         });
     }
 
-    let head_fallback = || GitStatusSummary {
-        is_repo: true,
-        branch: read_git_head_branch(&dot_git),
-        dirty_count: 0,
+    let head_fallback = || {
+        let (branch, detached) = read_git_head_branch(&dot_git);
+        GitStatusSummary {
+            is_repo: true,
+            branch,
+            detached,
+            dirty_count: 0,
+        }
     };
 
     if !git_config_is_safe(&dot_git) {
@@ -412,11 +421,14 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
     let text = String::from_utf8_lossy(&bytes);
     let mut lines = text.lines();
     let mut branch: Option<String> = None;
+    let mut detached = false;
 
     if let Some(header) = lines.next() {
         if let Some(rest) = header.strip_prefix("## ") {
             if rest.starts_with("HEAD (no branch)") {
-                branch = read_git_head_branch(&dot_git).or_else(|| Some("HEAD".to_string()));
+                let (head_b, _) = read_git_head_branch(&dot_git);
+                branch = head_b.or_else(|| Some("HEAD".to_string()));
+                detached = true;
             } else {
                 let clean = rest
                     .strip_prefix("No commits yet on ")
@@ -438,9 +450,11 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
     }
 
     let dirty_count = lines.filter(|l| !l.trim().is_empty()).count();
+    let (fallback_branch, fallback_detached) = read_git_head_branch(&dot_git);
     Ok(GitStatusSummary {
         is_repo: true,
-        branch: branch.or_else(|| read_git_head_branch(&dot_git)),
+        branch: branch.or(fallback_branch),
+        detached: detached || fallback_detached,
         dirty_count,
     })
 }

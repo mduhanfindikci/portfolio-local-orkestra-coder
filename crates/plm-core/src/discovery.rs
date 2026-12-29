@@ -1,7 +1,6 @@
 use crate::types::{RuntimeInfo, SystemSnapshot};
 use serde::Deserialize;
 use std::env;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -294,15 +293,8 @@ pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapsh
         note: "100% local Apple voice synthesis".to_string(),
     });
 
-    let workspace_path = workspace_override.unwrap_or_else(|| {
-        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let default_proj = PathBuf::from(&home).join("Projeler");
-        if default_proj.exists() {
-            default_proj.to_string_lossy().to_string()
-        } else {
-            home
-        }
-    });
+    // Workspace Trust: discovery never fabricates ~/Projeler or $HOME as an active workspace.
+    let workspace_path = workspace_override.unwrap_or_default();
 
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())

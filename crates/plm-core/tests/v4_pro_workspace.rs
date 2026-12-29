@@ -1,11 +1,12 @@
 use plm_core::checkpoint::{list_workspace_files, preview_workspace_diff};
 use plm_core::desktop_bridge::detect_git_status;
+use plm_core::discovery::discover_system_cached;
 use plm_core::memory::{load_recent_workspaces_in, record_recent_workspace_in};
 use plm_core::ollama::{
     build_chat_request_json, clamp_context_window, compute_tokens_per_sec, parse_stream_chunk_line,
     OllamaMessage, OllamaOutput, OllamaTelemetryAccum,
 };
-use plm_core::orchestrator::load_project_rules;
+use plm_core::orchestrator::{format_project_rules_for_system, load_project_rules};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -111,6 +112,7 @@ async fn detect_git_status_reads_branch_and_dirty_count_cleanly() {
         .expect("git status");
     assert!(repo.is_repo);
     assert_eq!(repo.branch.as_deref(), Some("main"));
+    assert!(!repo.detached);
     assert_eq!(repo.dirty_count, 2);
 
     // Non-git subdirectory inside a parent git repo MUST NOT walk up into parent `.git`.
@@ -166,6 +168,7 @@ async fn detect_git_status_blocks_malicious_git_config_execution_and_handles_det
         .await
         .expect("detached head");
     assert!(detached.is_repo);
+    assert!(detached.detached);
     assert_eq!(detached.branch.as_deref(), Some("0123456"));
 
     let _ = fs::remove_dir_all(&ws);
@@ -192,7 +195,17 @@ fn load_project_rules_reads_orkestra_rules_blocks_symlinks_and_caps_size() {
     let (source, text) = load_project_rules(ws.to_str().unwrap()).expect("rules loaded");
     assert_eq!(source, ".orkestra/rules.md");
     assert!(text.starts_with("RULE: keep it safe"));
-    assert!(text.len() <= 12 * 1024);
+    assert!(text.contains("[...truncated at 12 KB]"));
+    assert!(text.len() <= 12 * 1024 + 64);
+
+    let framed = format_project_rules_for_system(Some((&source, &text)), None);
+    assert!(framed.contains("<project_rules source=\".orkestra/rules.md\">"));
+    assert!(framed.contains("</project_rules>"));
+    // Must not duplicate CLAUDE.md when dispatching to cli:claude.
+    assert!(
+        format_project_rules_for_system(Some(("CLAUDE.md", "rules")), Some("cli:claude"))
+            .is_empty()
+    );
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&outside);
@@ -229,7 +242,20 @@ fn list_workspace_files_reaches_depth_6_skips_unity_library_and_preview_diff_cap
     fs::write(&big, vec![b'A'; 600 * 1024]).unwrap();
     assert!(preview_workspace_diff(ws.to_str().unwrap(), "huge.bin", "small").is_err());
 
+    // Oversized proposed new_content (> 4 MiB) must also be rejected before diff allocation.
+    let huge_new = "x".repeat(4 * 1024 * 1024 + 128);
+    assert!(preview_workspace_diff(ws.to_str().unwrap(), "fresh.txt", &huge_new).is_err());
+
     let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn discovery_without_workspace_override_returns_empty_workspace_path() {
+    let snap = discover_system_cached(None, true).await;
+    assert!(
+        snap.workspace_path.is_empty(),
+        "discovery must never fabricate ~/Projeler or $HOME as workspace_path"
+    );
 }
 
 #[test]

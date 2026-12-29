@@ -140,6 +140,7 @@ export function BrainDrawer({
   );
   const [diffPreview, setDiffPreview] = useState<FileDiffPreview | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffLoading, setDiffLoading] = useState<boolean>(false);
 
   const activeArt = selectedArtifact ?? artifacts[0] ?? null;
   if ((activeArt?.id ?? null) !== lastArtifactId) {
@@ -177,19 +178,25 @@ export function BrainDrawer({
     ) {
       setDiffPreview(null);
       setDiffError(null);
+      setDiffLoading(false);
       return;
     }
     let cancelled = false;
     setDiffError(null);
+    setDiffLoading(true);
     const timer = window.setTimeout(() => {
       previewFileDiff(workspacePath, resolvedPath, effectiveContent)
         .then((res) => {
-          if (!cancelled) setDiffPreview(res);
+          if (!cancelled) {
+            setDiffPreview(res);
+            setDiffLoading(false);
+          }
         })
         .catch((err) => {
           if (!cancelled) {
             setDiffPreview(null);
             setDiffError(String(err));
+            setDiffLoading(false);
           }
         });
     }, 250);
@@ -661,14 +668,22 @@ export function BrainDrawer({
                     {diffPreview && (
                       <div className="flex items-center justify-between font-mono text-[10.5px]">
                         <span className="text-ink-muted">
-                          {diffPreview.existedBefore
+                          {diffLoading
                             ? isTr
-                              ? "Mevcut dosya güncellenecek"
-                              : "Updating existing file"
-                            : isTr
-                              ? "Yeni dosya oluşturulacak"
-                              : "Creating new file"}
-                          {isEdited ? (isTr ? " · Düzenlendi" : " · Edited") : ""}
+                              ? "Diff güncelleniyor..."
+                              : "Updating diff..."
+                            : diffPreview.existedBefore
+                              ? isTr
+                                ? "Mevcut dosya güncellenecek"
+                                : "Updating existing file"
+                              : isTr
+                                ? "Yeni dosya oluşturulacak"
+                                : "Creating new file"}
+                          {!diffLoading && isEdited
+                            ? isTr
+                              ? " · Düzenlendi"
+                              : " · Edited"
+                            : ""}
                         </span>
                         <div className="flex items-center gap-2">
                           {isEdited && (

@@ -491,7 +491,7 @@ export async function getGitStatus(
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke<GitStatusSummary>("cmd_get_git_status", { workspace });
   }
-  return { isRepo: false, branch: null, dirtyCount: 0 };
+  return { isRepo: false, branch: null, detached: false, dirtyCount: 0 };
 }
 
 export async function checkProjectRules(

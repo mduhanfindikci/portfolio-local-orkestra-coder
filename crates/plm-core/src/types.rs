@@ -156,6 +156,8 @@ pub struct ProjectEnvironment {
 pub struct GitStatusSummary {
     pub is_repo: bool,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
     pub dirty_count: usize,
 }
 

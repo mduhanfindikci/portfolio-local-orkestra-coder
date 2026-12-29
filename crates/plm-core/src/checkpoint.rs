@@ -3,7 +3,9 @@ use chrono::Utc;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
@@ -815,32 +817,55 @@ pub fn compute_unified_diff(
 }
 
 /// Computes a unified diff preview for a proposed edit against the current workspace file.
+/// Opens existing files with `O_NOFOLLOW` + bounded `take()` reads to close stat-then-read TOCTOU
+/// and caps `new_content` at `MAX_WRITE_BYTES` before line allocation.
 pub fn preview_workspace_diff(
     workspace: &str,
     rel_path: &str,
     new_content: &str,
 ) -> Result<FileDiffPreview, String> {
+    if new_content.len() > MAX_WRITE_BYTES {
+        return Err(format!(
+            "Proposed file content exceeds safe diff/write limit ({} MB).",
+            MAX_WRITE_BYTES / (1024 * 1024)
+        ));
+    }
     let canonical_root = validate_workspace_root(workspace)?;
     let target = safe_join_canonical(&canonical_root, rel_path)?;
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err("Refusing to diff symlink.".to_string());
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100); // O_NOFOLLOW on Darwin
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(0x20000); // O_NOFOLLOW on Linux
+
+    match opts.open(&target) {
+        Ok(file) => {
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("Cannot inspect open file for diff: {e}"))?;
+            if !meta.is_file() {
+                return Err("Refusing to diff non-regular file.".to_string());
             }
-            if meta.len() as usize > MAX_READ_BYTES {
+            let mut buf = Vec::new();
+            file.take((MAX_READ_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed to read existing file for diff: {e}"))?;
+            if buf.len() > MAX_READ_BYTES {
                 return Err(format!(
                     "Existing file exceeds safe diff preview limit ({} KB).",
                     MAX_READ_BYTES / 1024
                 ));
             }
-            let prev = fs::read_to_string(&target)
-                .map_err(|e| format!("Failed to read existing file for diff: {e}"))?;
+            let prev = String::from_utf8(buf).map_err(|_| {
+                "Existing file is binary/non-UTF-8; cannot preview text diff.".to_string()
+            })?;
             Ok(compute_unified_diff(&prev, new_content, rel_path, true))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(compute_unified_diff("", new_content, rel_path, false))
         }
-        Err(e) => Err(format!("Cannot inspect target path: {e}")),
+        Err(e) => Err(format!("Cannot open target path for diff: {e}")),
     }
 }
 

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { Lang } from "../lib/i18n";
 
 interface WorkspaceHubProps {
@@ -33,6 +34,15 @@ export function WorkspaceHub({
   onSelectRecent,
   onClose,
 }: WorkspaceHubProps) {
+  const primaryBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (mode !== "modal" || !open) return;
+    const frame = window.requestAnimationFrame(() => {
+      primaryBtnRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [mode, open]);
+
   if (mode === "modal" && !open) return null;
   const isTr = lang === "tr";
 
@@ -68,6 +78,7 @@ export function WorkspaceHub({
 
       <div className="mt-4 flex flex-wrap items-center gap-2.5">
         <button
+          ref={primaryBtnRef}
           type="button"
           onClick={() => {
             void onPickFolder();
