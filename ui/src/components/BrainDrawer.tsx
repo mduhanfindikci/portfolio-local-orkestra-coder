@@ -1,19 +1,28 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { previewFileDiff } from "../lib/bridge";
 import { UI_TEXT, type Lang } from "../lib/i18n";
 import {
   LANE_COLORS,
+  type BatchApplyItem,
   type BrainLogEntry,
   type BrainStepStatus,
   type CheckpointRecord,
+  type FileDiffPreview,
+  type McpServerConfig,
+  type McpServerStatus,
+  type McpToolCallResult,
+  type PendingMcpApproval,
+  type ProjectEnvironment,
   type VibecoderArtifact,
   type WorkspaceFileEntry,
 } from "../lib/types";
+import { McpAppsPanel } from "./McpAppsPanel";
 
 interface BrainDrawerProps {
   lang: Lang;
   open: boolean;
-  activeTab: "brain" | "vibecoder";
-  onTabChange: (tab: "brain" | "vibecoder") => void;
+  activeTab: "brain" | "vibecoder" | "apps";
+  onTabChange: (tab: "brain" | "vibecoder" | "apps") => void;
   onClose: () => void;
   steps: BrainStepStatus[];
   logs: BrainLogEntry[];
@@ -22,14 +31,38 @@ interface BrainDrawerProps {
   onSelectArtifact: (a: VibecoderArtifact) => void;
   workspacePath: string;
   onWorkspacePathChange: (path: string) => void;
+  onPickWorkspaceFolder: () => Promise<void>;
   workspaceFiles: WorkspaceFileEntry[];
   onRefreshFiles: () => void;
   checkpoints: CheckpointRecord[];
   onApplyArtifact: (relPath: string, content: string, label: string) => Promise<void>;
+  onApplyBatch: (items: BatchApplyItem[], label: string) => Promise<void>;
   onUndoCheckpoint: (id: string) => Promise<void>;
+  onUndoBatch: (batchId: string) => Promise<void>;
   onVerifyWorkspace: (confirmed: boolean) => Promise<void>;
   verifyingWorkspace: boolean;
   verifyOutput: string | null;
+  pendingMcpApproval: PendingMcpApproval | null;
+  onResolveMcpApproval: (approved: boolean) => Promise<void>;
+  projectEnv: ProjectEnvironment | null;
+  onOpenDesktopApp: (
+    appId: "vscode" | "cursor" | "unity" | "finder",
+    relPath?: string
+  ) => Promise<void>;
+  mcpServers: McpServerConfig[];
+  mcpStatuses: McpServerStatus[];
+  enabledMcpServers: string[];
+  onToggleEnabledMcpServer: (serverId: string) => void;
+  onSaveMcpServer: (cfg: McpServerConfig) => Promise<void>;
+  onDeleteMcpServer: (serverId: string) => Promise<void>;
+  onConnectMcpServer: (serverId: string) => Promise<void>;
+  onDisconnectMcpServer: (serverId: string) => Promise<void>;
+  onCallMcpTool: (
+    serverId: string,
+    toolName: string,
+    argumentsJson: string,
+    confirmed: boolean
+  ) => Promise<McpToolCallResult>;
   toast: string | null;
 }
 
@@ -55,17 +88,34 @@ export function BrainDrawer({
   onSelectArtifact,
   workspacePath,
   onWorkspacePathChange,
+  onPickWorkspaceFolder,
   workspaceFiles,
   onRefreshFiles,
   checkpoints,
   onApplyArtifact,
+  onApplyBatch,
   onUndoCheckpoint,
+  onUndoBatch,
   onVerifyWorkspace,
   verifyingWorkspace,
   verifyOutput,
+  pendingMcpApproval,
+  onResolveMcpApproval,
+  projectEnv,
+  onOpenDesktopApp,
+  mcpServers,
+  mcpStatuses,
+  enabledMcpServers,
+  onToggleEnabledMcpServer,
+  onSaveMcpServer,
+  onDeleteMcpServer,
+  onConnectMcpServer,
+  onDisconnectMcpServer,
+  onCallMcpTool,
   toast,
 }: BrainDrawerProps) {
   const t = UI_TEXT[lang];
+  const isTr = lang === "tr";
   const [vibeSubTab, setVibeSubTab] = useState<
     "preview" | "code" | "files" | "checkpoints"
   >("preview");
@@ -74,39 +124,75 @@ export function BrainDrawer({
   const [lastArtifactId, setLastArtifactId] = useState<string | null>(null);
   const [confirmVerifyOpen, setConfirmVerifyOpen] = useState<boolean>(false);
   const [lastWorkspacePath, setLastWorkspacePath] = useState<string>(workspacePath);
-
-  if (!open) return null;
-
-  if (workspacePath !== lastWorkspacePath) {
-    setLastWorkspacePath(workspacePath);
-    setConfirmVerifyOpen(false);
-  }
-
-  const detectedVerifyCmd = workspaceFiles.some((f) => f.relPath === "Cargo.toml")
-    ? "cargo check --workspace"
-    : workspaceFiles.some((f) => f.relPath === "package.json")
-      ? "npm run build"
-      : "cargo check --workspace / npm run build";
+  const [codeViewMode, setCodeViewMode] = useState<"diff" | "raw">("diff");
+  const [diffPreview, setDiffPreview] = useState<FileDiffPreview | null>(null);
+  const [diffError, setDiffError] = useState<string | null>(null);
 
   const activeArt = selectedArtifact ?? artifacts[0] ?? null;
   if ((activeArt?.id ?? null) !== lastArtifactId) {
     setLastArtifactId(activeArt?.id ?? null);
     setTargetFileInput(activeArt?.filePath ?? "");
   }
+  if (workspacePath !== lastWorkspacePath) {
+    setLastWorkspacePath(workspacePath);
+    setConfirmVerifyOpen(false);
+  }
+
   const resolvedPath =
     targetFileInput.trim() ||
     activeArt?.filePath ||
     "vibecode-output.html";
 
+  useEffect(() => {
+    if (!open || activeTab !== "vibecoder" || vibeSubTab !== "code" || !activeArt || !workspacePath) {
+      return;
+    }
+    let cancelled = false;
+    setDiffError(null);
+    previewFileDiff(workspacePath, resolvedPath, activeArt.content)
+      .then((res) => {
+        if (!cancelled) setDiffPreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDiffPreview(null);
+          setDiffError(String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeTab, vibeSubTab, activeArt, workspacePath, resolvedPath]);
+
+  if (!open) return null;
+
+  const detectedVerifyCmd = workspaceFiles.some((f) => f.relPath === "Cargo.toml")
+    ? "cargo check --workspace"
+    : workspaceFiles.some((f) => f.relPath === "package.json")
+      ? "npm run build"
+      : projectEnv?.kind === "unity"
+        ? "dotnet build --nologo"
+        : "cargo check --workspace / npm run build";
+
+  const batchableArtifacts: BatchApplyItem[] = artifacts
+    .filter((a) => Boolean(a.filePath))
+    .map((a) => ({ relPath: a.filePath as string, content: a.content }));
+
+  // Group checkpoints by batchId for 1-click full multi-file rollback.
+  const batchIds = Array.from(
+    new Set(checkpoints.map((c) => c.batchId).filter((b): b is string => Boolean(b)))
+  );
+  const connectedMcpCount = mcpStatuses.filter((s) => s.status === "CONNECTED").length;
+
   return (
-    <aside className="flex h-full w-full shrink-0 flex-col border-l border-subtle bg-surface md:w-[430px] xl:w-[470px]">
+    <aside className="flex h-full w-full shrink-0 flex-col border-l border-subtle bg-surface md:w-[440px] xl:w-[490px]">
       {/* Drawer Header */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-subtle px-3">
-        <div className="flex items-center rounded-lg border border-subtle bg-canvas p-0.5 text-[12px] font-medium">
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-subtle px-3">
+        <div className="flex items-center rounded-lg border border-subtle bg-canvas p-0.5 text-[11.5px] font-medium">
           <button
             type="button"
             onClick={() => onTabChange("brain")}
-            className={`rounded-md px-3 py-1 transition-colors ${
+            className={`rounded-md px-2.5 py-1 transition-colors ${
               activeTab === "brain"
                 ? "bg-elevated text-lane-think"
                 : "text-ink-secondary hover:text-ink-primary"
@@ -117,7 +203,7 @@ export function BrainDrawer({
           <button
             type="button"
             onClick={() => onTabChange("vibecoder")}
-            className={`rounded-md px-3 py-1 transition-colors ${
+            className={`rounded-md px-2.5 py-1 transition-colors ${
               activeTab === "vibecoder"
                 ? "bg-elevated text-lane-build"
                 : "text-ink-secondary hover:text-ink-primary"
@@ -126,21 +212,69 @@ export function BrainDrawer({
             {t.drawerTabs.vibecoder}
             {artifacts.length > 0 ? ` (${artifacts.length})` : ""}
           </button>
+          <button
+            type="button"
+            onClick={() => onTabChange("apps")}
+            className={`rounded-md px-2.5 py-1 transition-colors ${
+              activeTab === "apps"
+                ? "bg-elevated text-lane-plan"
+                : "text-ink-secondary hover:text-ink-primary"
+            }`}
+          >
+            {isTr ? "Apps & MCP" : "Apps & MCP"}
+            {connectedMcpCount > 0 ? ` (${connectedMcpCount})` : ""}
+          </button>
         </div>
 
         <button
           type="button"
           onClick={onClose}
-          className="rounded-md border border-subtle bg-canvas px-2.5 py-1 text-[11.5px] text-ink-secondary hover:border-strong hover:text-ink-primary"
+          className="rounded-md border border-subtle bg-canvas px-2 py-1 text-[11.5px] text-ink-secondary hover:border-strong hover:text-ink-primary"
         >
           {t.hideBrain}
         </button>
       </div>
 
-      {/* TAB 1: BACKGROUND BRAIN */}
+      {/* Mid-Run MCP Tool Approval Gate Banner */}
+      {pendingMcpApproval && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          className="shrink-0 space-y-2 border-b border-lane-plan/60 bg-lane-plan/15 p-3 text-[11.5px]"
+        >
+          <div className="font-semibold text-lane-plan">
+            {isTr
+              ? "⚠ Ajan MCP Aracı Çalıştırmak İstiyor"
+              : "⚠ Agent Requests MCP Tool Call"}
+          </div>
+          <div className="font-mono text-[11px] text-ink-primary">
+            {pendingMcpApproval.serverId} → {pendingMcpApproval.toolName}
+          </div>
+          <pre className="max-h-24 overflow-auto rounded border border-subtle bg-input p-2 font-mono text-[10.5px] text-ink-secondary">
+            {pendingMcpApproval.argumentsJson}
+          </pre>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void onResolveMcpApproval(false)}
+              className="rounded-md border border-subtle bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:border-strong"
+            >
+              {isTr ? "Reddet" : "Reject"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void onResolveMcpApproval(true)}
+              className="rounded-md bg-lane-build px-3 py-1 text-[11px] font-semibold text-canvas hover:opacity-90"
+            >
+              {isTr ? "Onayla ve Çalıştır" : "Approve & Run"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 1: SEQUENTIAL AGENT PIPELINE */}
       {activeTab === "brain" && (
-        <div className="min-h-0 flex-1 overflow-y-auto p-3.5 space-y-4">
-          {/* Compact Visual Flow Strip */}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5">
           <div>
             <div className="mb-2 text-[11.5px] font-semibold text-ink-secondary">
               {t.flowTitle}
@@ -156,8 +290,7 @@ export function BrainDrawer({
                     <div key={lane} className="flex items-center gap-1.5">
                       <span
                         style={{
-                          borderColor:
-                            running || done ? `${color}80` : undefined,
+                          borderColor: running || done ? `${color}80` : undefined,
                           color: running || done ? color : undefined,
                           backgroundColor: running
                             ? `${color}20`
@@ -176,8 +309,7 @@ export function BrainDrawer({
                             running ? "brain-pulse" : ""
                           }`}
                           style={{
-                            backgroundColor:
-                              running || done ? color : "#4b5563",
+                            backgroundColor: running || done ? color : "#4b5563",
                           }}
                         />
                         <span>{t.lanes[lane]}</span>
@@ -190,7 +322,6 @@ export function BrainDrawer({
             </div>
           </div>
 
-          {/* Step Cards */}
           {steps.length === 0 ? (
             <div className="rounded-xl border border-subtle bg-canvas p-5 text-center text-[12.5px] leading-relaxed text-ink-secondary">
               {t.brainEmpty}
@@ -209,9 +340,7 @@ export function BrainDrawer({
                   >
                     <button
                       type="button"
-                      onClick={() =>
-                        setExpandedStepId(isOpen ? null : step.id)
-                      }
+                      onClick={() => setExpandedStepId(isOpen ? null : step.id)}
                       className="flex w-full items-start justify-between gap-2 px-3 py-2.5 text-left hover:bg-elevated/40"
                     >
                       <div className="min-w-0 flex-1">
@@ -260,7 +389,6 @@ export function BrainDrawer({
             </div>
           )}
 
-          {/* Live Log Stream */}
           {logs.length > 0 && (
             <div>
               <div className="mb-1.5 text-[11.5px] font-semibold text-ink-secondary">
@@ -285,10 +413,9 @@ export function BrainDrawer({
         </div>
       )}
 
-      {/* TAB 2: OPTIMIZE VIBECODER STUDIO */}
+      {/* TAB 2: VIBECODER, UNIFIED DIFF & SHA-256 ROLLBACK */}
       {activeTab === "vibecoder" && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Sub-tabs */}
           <div className="flex shrink-0 items-center gap-1 border-b border-subtle bg-canvas px-3 py-2 text-[11.5px]">
             {(["preview", "code", "files", "checkpoints"] as const).map(
               (sub) => (
@@ -355,18 +482,82 @@ export function BrainDrawer({
             </div>
           )}
 
-          {/* Code & Safe Apply Sub-tab */}
+          {/* Code, Unified Diff & Batch Apply Sub-tab */}
           {vibeSubTab === "code" && (
             <div className="flex min-h-0 flex-1 flex-col">
               {activeArt ? (
                 <>
-                  <div className="shrink-0 space-y-2 border-b border-subtle bg-canvas p-3">
-                    <div className="text-[11px] font-medium text-ink-muted">
-                      {t.workspaceFolder}:{" "}
-                      <span className="font-mono text-ink-secondary">
-                        {workspacePath}
-                      </span>
+                  {artifacts.length > 1 && (
+                    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-subtle bg-surface px-3 py-1.5">
+                      <div className="flex gap-1.5 overflow-x-auto">
+                        {artifacts.map((a) => (
+                          <button
+                            key={a.id}
+                            type="button"
+                            onClick={() => onSelectArtifact(a)}
+                            className={`shrink-0 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                              activeArt.id === a.id
+                                ? "border-lane-build bg-lane-build/15 text-lane-build"
+                                : "border-subtle bg-canvas text-ink-secondary"
+                            }`}
+                          >
+                            {a.title}
+                          </button>
+                        ))}
+                      </div>
+                      {batchableArtifacts.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onApplyBatch(
+                              batchableArtifacts,
+                              `Batch (${batchableArtifacts.length} files)`
+                            )
+                          }
+                          className="shrink-0 rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/25"
+                        >
+                          {isTr
+                            ? `Tümünü Uygula (${batchableArtifacts.length})`
+                            : `Apply All (${batchableArtifacts.length})`}
+                        </button>
+                      )}
                     </div>
+                  )}
+
+                  <div className="shrink-0 space-y-2 border-b border-subtle bg-canvas p-3">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-ink-muted">
+                      <span className="truncate">
+                        {t.workspaceFolder}:{" "}
+                        <span className="font-mono text-ink-secondary">
+                          {workspacePath}
+                        </span>
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setCodeViewMode("diff")}
+                          className={`rounded px-2 py-0.5 font-mono text-[10.5px] ${
+                            codeViewMode === "diff"
+                              ? "bg-elevated text-lane-build"
+                              : "text-ink-muted"
+                          }`}
+                        >
+                          Diff
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCodeViewMode("raw")}
+                          className={`rounded px-2 py-0.5 font-mono text-[10.5px] ${
+                            codeViewMode === "raw"
+                              ? "bg-elevated text-ink-primary"
+                              : "text-ink-muted"
+                          }`}
+                        >
+                          Raw
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="flex gap-2">
                       <input
                         type="text"
@@ -378,7 +569,7 @@ export function BrainDrawer({
                       <button
                         type="button"
                         onClick={() =>
-                          onApplyArtifact(
+                          void onApplyArtifact(
                             resolvedPath,
                             activeArt.content,
                             `Vibecoder: ${activeArt.title}`
@@ -389,10 +580,55 @@ export function BrainDrawer({
                         {t.applyBtn}
                       </button>
                     </div>
+
+                    {diffPreview && (
+                      <div className="flex items-center justify-between font-mono text-[10.5px]">
+                        <span className="text-ink-muted">
+                          {diffPreview.existedBefore
+                            ? isTr
+                              ? "Mevcut dosya güncellenecek"
+                              : "Updating existing file"
+                            : isTr
+                              ? "Yeni dosya oluşturulacak"
+                              : "Creating new file"}
+                        </span>
+                        <span>
+                          <span className="text-lane-build">
+                            +{diffPreview.addedLines}
+                          </span>{" "}
+                          <span className="text-lane-err">
+                            -{diffPreview.removedLines}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                    {diffError && (
+                      <div className="text-[11px] text-lane-err">{diffError}</div>
+                    )}
                   </div>
-                  <pre className="min-h-0 flex-1 overflow-auto bg-input p-3.5 font-mono text-[12px] leading-relaxed text-ink-primary">
-                    <code>{activeArt.content}</code>
-                  </pre>
+
+                  {codeViewMode === "diff" && diffPreview ? (
+                    <pre className="min-h-0 flex-1 overflow-auto bg-input p-3 font-mono text-[11.5px] leading-relaxed">
+                      {diffPreview.unifiedDiff.split("\n").map((line, i) => {
+                        const cls = line.startsWith("+")
+                          ? "text-lane-build bg-lane-build/10 block px-1"
+                          : line.startsWith("-")
+                            ? "text-lane-err bg-lane-err/10 block px-1"
+                            : line.startsWith("@@")
+                              ? "text-lane-think block px-1"
+                              : "text-ink-secondary block px-1";
+                        return (
+                          <span key={i} className={cls}>
+                            {line}
+                          </span>
+                        );
+                      })}
+                    </pre>
+                  ) : (
+                    <pre className="min-h-0 flex-1 overflow-auto bg-input p-3.5 font-mono text-[12px] leading-relaxed text-ink-primary">
+                      <code>{activeArt.content}</code>
+                    </pre>
+                  )}
                 </>
               ) : (
                 <div className="flex flex-1 items-center justify-center p-6 text-center text-[13px] text-ink-secondary">
@@ -402,20 +638,28 @@ export function BrainDrawer({
             </div>
           )}
 
-          {/* Project Files Sub-tab */}
+          {/* Project Files & Confirmed Build Check Sub-tab */}
           {vibeSubTab === "files" && (
             <div className="flex min-h-0 flex-1 flex-col">
-              <div className="flex shrink-0 items-center gap-2 border-b border-subtle bg-canvas p-2.5">
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-subtle bg-canvas p-2.5">
                 <input
                   type="text"
                   value={workspacePath}
                   onChange={(e) => onWorkspacePathChange(e.target.value)}
-                  className="min-w-0 flex-1 rounded-md border border-subtle bg-input px-2.5 py-1.5 font-mono text-[11.5px] text-ink-primary focus:border-lane-plan focus:outline-none"
+                  className="min-w-0 flex-1 rounded-md border border-subtle bg-input px-2 py-1.5 font-mono text-[11px] text-ink-primary focus:border-lane-plan focus:outline-none"
                 />
                 <button
                   type="button"
+                  onClick={() => void onPickWorkspaceFolder()}
+                  className="shrink-0 rounded-md border border-subtle bg-elevated px-2 py-1.5 text-[11px] text-ink-primary hover:border-strong"
+                  title={isTr ? "Finder'dan klasör seç" : "Choose folder in Finder"}
+                >
+                  {isTr ? "Klasör" : "Browse"}
+                </button>
+                <button
+                  type="button"
                   onClick={onRefreshFiles}
-                  className="shrink-0 rounded-md border border-subtle bg-elevated px-2.5 py-1.5 text-[11.5px] text-ink-primary hover:border-strong"
+                  className="shrink-0 rounded-md border border-subtle bg-elevated px-2 py-1.5 text-[11px] text-ink-primary hover:border-strong"
                 >
                   {t.rescan}
                 </button>
@@ -423,13 +667,13 @@ export function BrainDrawer({
                   type="button"
                   onClick={() => setConfirmVerifyOpen(true)}
                   disabled={verifyingWorkspace}
-                  className="shrink-0 rounded-md border border-lane-build/60 bg-lane-build/10 px-2.5 py-1.5 text-[11.5px] font-medium text-lane-build hover:bg-lane-build/20 disabled:opacity-50"
+                  className="shrink-0 rounded-md border border-lane-build/60 bg-lane-build/10 px-2 py-1.5 text-[11px] font-medium text-lane-build hover:bg-lane-build/20 disabled:opacity-50"
                 >
                   {verifyingWorkspace
-                    ? lang === "tr"
+                    ? isTr
                       ? "Kontrol..."
                       : "Checking..."
-                    : lang === "tr"
+                    : isTr
                       ? "Derleme Kontrolü"
                       : "Build Check"}
                 </button>
@@ -439,21 +683,21 @@ export function BrainDrawer({
                   role="alertdialog"
                   aria-modal="true"
                   aria-label={
-                    lang === "tr"
+                    isTr
                       ? "Kod Çalıştırma Onayı"
                       : "Confirm Build Script Execution"
                   }
                   className="shrink-0 space-y-2 border-b border-lane-plan/50 bg-lane-plan/10 p-3 text-[11.5px] leading-relaxed text-ink-primary"
                 >
                   <div className="font-semibold text-lane-plan">
-                    {lang === "tr"
+                    {isTr
                       ? "⚠ Kod Çalıştırma Onayı Gerekli"
                       : "⚠ Code Execution Confirmation Required"}
                   </div>
                   <p className="text-ink-secondary">
-                    {lang === "tr"
-                      ? "Bu işlem aktif klasörde yerel derleme betiklerini (build.rs, proc-macro veya package.json scriptleri) kullanıcı yetkilerinizle çalıştırır; yapay zekânın yeni yazdığı kodlar da buna dahildir. Çalıştırmadan önce değişen dosyaları inceleyin."
-                      : "This executes local project build scripts (build.rs, proc-macros, or package.json scripts) with your user privileges, including code just written by an AI model. Review modified files before proceeding."}
+                    {isTr
+                      ? "Bu işlem aktif klasörde yerel derleme betiklerini (build.rs, proc-macro, package.json veya dotnet) kullanıcı yetkilerinizle çalıştırır; yapay zekânın yeni yazdığı kodlar da buna dahildir. Çalıştırmadan önce değişen dosyaları inceleyin."
+                      : "This executes local project build scripts (build.rs, proc-macros, package.json, or dotnet) with your user privileges, including code just written by an AI model. Review modified files before proceeding."}
                   </p>
                   <div className="rounded-md border border-subtle bg-input px-2.5 py-1.5 font-mono text-[11px] text-ink-secondary">
                     <div>
@@ -471,7 +715,7 @@ export function BrainDrawer({
                       onClick={() => setConfirmVerifyOpen(false)}
                       className="rounded-md border border-subtle bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary hover:border-strong hover:text-ink-primary"
                     >
-                      {lang === "tr" ? "İptal" : "Cancel"}
+                      {isTr ? "İptal" : "Cancel"}
                     </button>
                     <button
                       type="button"
@@ -481,7 +725,7 @@ export function BrainDrawer({
                       }}
                       className="rounded-md bg-lane-plan px-3 py-1 text-[11.5px] font-semibold text-canvas hover:opacity-90"
                     >
-                      {lang === "tr"
+                      {isTr
                         ? "Dosyaları İnceledim — Çalıştır"
                         : "I Reviewed Files — Run"}
                     </button>
@@ -493,32 +737,76 @@ export function BrainDrawer({
                   {verifyOutput}
                 </pre>
               )}
-              <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-subtle/60 p-2 font-mono text-[11.5px]">
+              <div className="min-h-0 flex-1 divide-y divide-subtle/60 overflow-y-auto p-2 font-mono text-[11.5px]">
                 {workspaceFiles.map((f) => (
                   <div
                     key={f.relPath}
-                    className="flex items-center justify-between px-2 py-1.5 text-ink-secondary hover:bg-elevated/40"
+                    className="flex items-center justify-between gap-2 px-2 py-1.5 text-ink-secondary hover:bg-elevated/40"
                   >
                     <span className="truncate">
                       {f.isDir ? "▸ " : "  "}
-                      <span className={f.isDir ? "text-lane-plan" : "text-ink-primary"}>
+                      <span
+                        className={f.isDir ? "text-lane-plan" : "text-ink-primary"}
+                      >
                         {f.relPath}
                       </span>
                     </span>
-                    {!f.isDir && (
-                      <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
-                        {(f.sizeBytes / 1024).toFixed(1)} KB
-                      </span>
-                    )}
+                    <div className="flex shrink-0 items-center gap-2">
+                      {!f.isDir && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void onOpenDesktopApp("vscode", f.relPath)}
+                            className="rounded border border-subtle px-1.5 py-0.5 text-[10px] text-ink-muted hover:border-lane-think hover:text-lane-think"
+                            title="VS Code"
+                          >
+                            Code
+                          </button>
+                          <span className="text-[10px] text-ink-muted">
+                            {(f.sizeBytes / 1024).toFixed(1)} KB
+                          </span>
+                        </>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
             </div>
           )}
 
-          {/* Auto-Checkpoint Shield Sub-tab */}
+          {/* Auto-Checkpoint & Batch Rollback Shield Sub-tab */}
           {vibeSubTab === "checkpoints" && (
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-2">
+            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+              {batchIds.length > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-lane-plan/40 bg-lane-plan/10 p-2.5">
+                  <div className="text-[11px] font-semibold text-lane-plan">
+                    {isTr
+                      ? "Çoklu Dosya Grupları (Tek Tıkla Geri Al)"
+                      : "Multi-File Batches (1-Click Full Rollback)"}
+                  </div>
+                  {batchIds.map((bid) => {
+                    const count = checkpoints.filter((c) => c.batchId === bid).length;
+                    return (
+                      <div
+                        key={bid}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-canvas px-2.5 py-1.5 text-[11px]"
+                      >
+                        <span className="font-mono text-ink-primary">
+                          {bid} ({count} {isTr ? "dosya" : "file(s)"})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void onUndoBatch(bid)}
+                          className="rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2 py-0.5 text-[10.5px] font-semibold text-lane-plan hover:bg-lane-plan/25"
+                        >
+                          {isTr ? "Grubu Geri Al" : "Rollback Batch"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               {checkpoints.length === 0 ? (
                 <div className="rounded-xl border border-subtle bg-canvas p-5 text-center text-[12.5px] leading-relaxed text-ink-secondary">
                   {t.noCheckpoints}
@@ -532,6 +820,11 @@ export function BrainDrawer({
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 font-mono text-[11px]">
                         <span className="text-lane-build">{cp.id}</span>
+                        {cp.batchId && (
+                          <span className="rounded bg-elevated px-1 text-[9.5px] text-lane-plan">
+                            {cp.batchId}
+                          </span>
+                        )}
                         <span className="text-ink-muted">{cp.createdAt}</span>
                       </div>
                       <div className="mt-0.5 truncate font-mono text-[12px] font-medium text-ink-primary">
@@ -543,7 +836,7 @@ export function BrainDrawer({
                     </div>
                     <button
                       type="button"
-                      onClick={() => onUndoCheckpoint(cp.id)}
+                      onClick={() => void onUndoCheckpoint(cp.id)}
                       className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/20"
                     >
                       {t.undoBtn}
@@ -554,6 +847,25 @@ export function BrainDrawer({
             </div>
           )}
         </div>
+      )}
+
+      {/* TAB 3: APPS & MCP */}
+      {activeTab === "apps" && (
+        <McpAppsPanel
+          lang={lang}
+          workspacePath={workspacePath}
+          projectEnv={projectEnv}
+          onOpenDesktopApp={onOpenDesktopApp}
+          servers={mcpServers}
+          statuses={mcpStatuses}
+          enabledServerIds={enabledMcpServers}
+          onToggleEnabledServer={onToggleEnabledMcpServer}
+          onSaveServer={onSaveMcpServer}
+          onDeleteServer={onDeleteMcpServer}
+          onConnectServer={onConnectMcpServer}
+          onDisconnectServer={onDisconnectMcpServer}
+          onCallMcpTool={onCallMcpTool}
+        />
       )}
     </aside>
   );

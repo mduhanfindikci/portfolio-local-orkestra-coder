@@ -66,3 +66,50 @@ test("Build Check requires explicit UI confirmation and Rust IPC confirmed flag"
   assert.match(rustSrc, /async fn cmd_verify_workspace\([\s\S]*confirmed:\s*bool/);
   assert.match(rustSrc, /if !confirmed \{/);
 });
+
+test("capabilities grant only minimal core:default and dialog:allow-open permissions", () => {
+  const capRaw = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "capabilities", "default.json"),
+    "utf8"
+  );
+  const cap = JSON.parse(capRaw);
+  assert.deepEqual(cap.permissions, ["core:default", "dialog:allow-open"]);
+});
+
+test("Rust IPC requires confirmed flag on manual MCP tool execution", () => {
+  const rustSrc = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "src", "lib.rs"),
+    "utf8"
+  );
+  assert.match(rustSrc, /async fn cmd_call_mcp_tool\([\s\S]*confirmed:\s*bool/);
+});
+
+test("ModelPickerPopover surfaces local vs external CLI tags, RAM warning and CLI side-effect notice", () => {
+  const src = readFileSync(
+    path.join(uiRoot, "src", "components", "ModelPickerPopover.tsx"),
+    "utf8"
+  );
+  assert.match(src, /\[LOCAL\]|\[YEREL\]/);
+  assert.match(src, /\[EXTERNAL CLI\]|\[HARİCİ\/CLI\]/);
+  assert.match(src, /memoryGb\s*<\s*24/);
+  assert.match(src, /workspace_autonomous/);
+});
+
+test("BrainDrawer and McpAppsPanel enforce mid-run MCP approval and unified diff preview", () => {
+  const drawerSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  assert.match(drawerSrc, /onResolveMcpApproval/);
+  assert.match(drawerSrc, /unifiedDiff/);
+  assert.match(drawerSrc, /onApplyBatch/);
+  assert.match(drawerSrc, /onUndoBatch/);
+
+  const mcpSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "McpAppsPanel.tsx"),
+    "utf8"
+  );
+  assert.match(mcpSrc, /onOpenDesktopApp/);
+  assert.match(mcpSrc, /autoApprovedTools/);
+  assert.match(mcpSrc, /role="alertdialog"/);
+});

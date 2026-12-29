@@ -1,8 +1,16 @@
 import type {
+  BatchApplyItem,
   CheckpointRecord,
   EngineEvent,
+  ExecutionMode,
+  FileDiffPreview,
+  McpServerConfig,
+  McpServerStatus,
+  McpToolCallResult,
+  ProjectEnvironment,
   ProjectVerificationResult,
   RunStrategy,
+  StageModelConfig,
   SystemSnapshot,
   WorkspaceFileEntry,
 } from "./types";
@@ -116,6 +124,12 @@ export async function startRun(payload: {
   voiceEnabled: boolean;
   workspacePath?: string | null;
   history: Array<{ role: string; content: string }>;
+  stageModels?: StageModelConfig;
+  executionMode?: ExecutionMode;
+  attachedFiles?: string[];
+  maxTurns?: number;
+  autoBuildCheckConfirmed?: boolean;
+  enabledMcpServers?: string[];
 }): Promise<string> {
   if (isTauriRuntime()) {
     const { invoke } = await import("@tauri-apps/api/core");
@@ -131,6 +145,12 @@ export async function startRun(payload: {
         voiceEnabled: payload.voiceEnabled,
         workspacePath: payload.workspacePath ?? null,
         history: payload.history,
+        stageModels: payload.stageModels ?? {},
+        executionMode: payload.executionMode ?? "approved",
+        attachedFiles: payload.attachedFiles ?? [],
+        maxTurns: payload.maxTurns ?? null,
+        autoBuildCheckConfirmed: payload.autoBuildCheckConfirmed ?? false,
+        enabledMcpServers: payload.enabledMcpServers ?? [],
       },
     });
   }
@@ -428,4 +448,190 @@ export async function saveSessions(payload: string): Promise<void> {
     return;
   }
   window.localStorage.setItem("plm_v2_sessions", payload);
+}
+
+export async function pickWorkspaceFolder(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({ directory: true, multiple: false });
+    return typeof selected === "string" ? selected : null;
+  }
+  return null;
+}
+
+export async function detectProjectEnv(
+  workspace: string
+): Promise<ProjectEnvironment> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<ProjectEnvironment>("cmd_detect_project_env", { workspace });
+  }
+  return {
+    kind: "generic",
+    unityVersion: null,
+    installedApps: ["vscode", "finder"],
+  };
+}
+
+export async function previewFileDiff(
+  workspace: string,
+  relPath: string,
+  content: string
+): Promise<FileDiffPreview> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<FileDiffPreview>("cmd_preview_file_diff", {
+      workspace,
+      relPath,
+      content,
+    });
+  }
+  const lines = content.split("\n");
+  return {
+    relPath,
+    existedBefore: false,
+    addedLines: lines.length,
+    removedLines: 0,
+    truncated: false,
+    unifiedDiff: `--- /dev/null\n+++ b/${relPath}\n${lines.map((l) => `+${l}`).join("\n")}\n`,
+  };
+}
+
+export async function applyBatchFiles(
+  workspace: string,
+  items: BatchApplyItem[],
+  label: string
+): Promise<[string, CheckpointRecord[]]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<[string, CheckpointRecord[]]>("cmd_apply_batch_files", {
+      workspace,
+      items,
+      label,
+    });
+  }
+  const batchId = `batch-${Date.now().toString(36).slice(-6)}`;
+  return [
+    batchId,
+    items.map((it, i) => ({
+      id: `cp-${i}-${Date.now().toString(36).slice(-4)}`,
+      createdAt: new Date().toLocaleTimeString(),
+      filePath: it.relPath,
+      workspacePath: workspace,
+      existedBefore: false,
+      batchId,
+      label,
+    })),
+  ];
+}
+
+export async function undoBatch(batchId: string): Promise<string[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string[]>("cmd_undo_batch", { batchId });
+  }
+  return [];
+}
+
+export async function openInDesktopApp(
+  workspace: string,
+  appId: "vscode" | "cursor" | "unity" | "finder",
+  relPath?: string,
+  line?: number
+): Promise<string> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string>("cmd_open_in_desktop_app", {
+      workspace,
+      appId,
+      relPath: relPath ?? null,
+      line: line ?? null,
+    });
+  }
+  return `Preview: open ${appId}`;
+}
+
+export async function listMcpServers(): Promise<McpServerConfig[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<McpServerConfig[]>("cmd_list_mcp_servers");
+  }
+  return [];
+}
+
+export async function listMcpStatuses(): Promise<McpServerStatus[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<McpServerStatus[]>("cmd_list_mcp_statuses");
+  }
+  return [];
+}
+
+export async function saveMcpServer(
+  server: McpServerConfig
+): Promise<McpServerConfig[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<McpServerConfig[]>("cmd_save_mcp_server", { server });
+  }
+  return [server];
+}
+
+export async function deleteMcpServer(
+  serverId: string
+): Promise<McpServerConfig[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<McpServerConfig[]>("cmd_delete_mcp_server", { serverId });
+  }
+  return [];
+}
+
+export async function connectMcpServer(
+  serverId: string
+): Promise<McpServerStatus> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<McpServerStatus>("cmd_connect_mcp_server", { serverId });
+  }
+  throw new Error("MCP stdio servers require native macOS app runtime.");
+}
+
+export async function disconnectMcpServer(serverId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("cmd_disconnect_mcp_server", { serverId });
+  }
+}
+
+export async function callMcpTool(
+  serverId: string,
+  toolName: string,
+  argumentsJson: string,
+  confirmed: boolean
+): Promise<McpToolCallResult> {
+  if (!confirmed) {
+    throw new Error("Manual MCP tool call requires explicit confirmation.");
+  }
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<McpToolCallResult>("cmd_call_mcp_tool", {
+      serverId,
+      toolName,
+      argumentsJson,
+      confirmed,
+    });
+  }
+  throw new Error("MCP stdio servers require native macOS app runtime.");
+}
+
+export async function resolveMcpApproval(
+  runId: string,
+  callId: string,
+  approved: boolean
+): Promise<void> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("cmd_resolve_mcp_approval", { runId, callId, approved });
+  }
 }

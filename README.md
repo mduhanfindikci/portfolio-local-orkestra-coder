@@ -1,8 +1,10 @@
 # Portfolio Local Orkestra Coder
 
-**Native macOS Desktop Studio (Rust `crates/plm-core` + Tauri v2 + React/Vite) focused on two core engineering primitives:**
-1. **Inspectable Sequential Multi-Agent Pipeline (`Planner → Critic → Builder → Format Check`)** for local Ollama models and whitelisted CLI agents.
-2. **Atomic Workspace Apply & SHA-256 Verified Checkpoint Rollback** with symlink/traversal defense, permission preservation, sandboxed live preview, and user-confirmed project build checks.
+**Native macOS Desktop Orchestrator (Rust `crates/plm-core` + Tauri v2 + React/Vite) built around four core engineering primitives:**
+1. **In-Chat Model & Per-Stage Routing (`Planner → Critic → Builder → Format Check`)** for local Ollama models and whitelisted CLI tools, with bounded Critic↔Builder refinement and `< 24 GB` unified-memory swap guards.
+2. **Workspace File Context (`@file`), Unified Diff & Atomic Batch SHA-256 Rollback** with symlink/traversal defense, Unix permission preservation, and multi-turn `batch_id` undo.
+3. **Universal Pure-Rust Stdio MCP Client (`mcp_client.rs`)** connecting to Unity MCP, Blender MCP, or custom local MCP servers with mid-run pause/resume approval gates (never auto-trusting `readOnlyHint`).
+4. **Allowlisted macOS Desktop App Bridges (`desktop_bridge.rs`)** opening authorized workspaces/files in **VS Code, Cursor, Unity, and Finder** (plus native Finder folder picking and macOS Dock reopen) with zero shell interpolation.
 
 > Pure Rust async core (`tokio`, `reqwest`, `serde`) paired with macOS's built-in `WKWebView` via Tauri v2 — no bundled Chromium or Node.js runtime inside the macOS `.app` bundle.
 
@@ -143,13 +145,15 @@ npm run ui:build
 │   │   ├── discovery.rs          # 30s-cached Ollama, CLI & macOS hardware probe
 │   │   ├── ollama.rs             # Byte-safe UTF-8 line streaming client + instant cancel
 │   │   ├── cli_runner.rs         # Concurrent stdout/stderr pipes, timeout, cancel, exit checks
-│   │   ├── orchestrator.rs       # Fast Path, sequential pipeline, Format Check & Build Check
-│   │   ├── checkpoint.rs         # Workspace auth, symlink defense, atomic writes, SHA-256
+│   │   ├── desktop_bridge.rs     # Unity/Rust/Node project probe & allowlisted app launchers
+│   │   ├── mcp_client.rs         # Pure-Rust stdio JSON-RPC 2.0 MCP client & per-tool allowlist
+│   │   ├── orchestrator.rs       # Per-stage routing, bounded loop, MCP approval hub & Build Check
+│   │   ├── checkpoint.rs         # Workspace auth, symlink defense, unified diff & batch SHA-256
 │   │   ├── memory.rs             # Atomic sessions.json store with corruption backup
 │   │   └── voice.rs              # macOS `say --` controller with Drop cleanup
-│   └── tests/                    # Security, concurrency, deadlock, UTF-8 & core tests
+│   └── tests/                    # Security, concurrency, deadlock, UTF-8, MCP & batch tests
 ├── scripts/build-dmg.sh          # Ad-hoc deep codesign + strict verify + UDZO DMG + SHA-256
-├── src-tauri/                    # Tauri v2 shell, strict CSP & confirmed/workspace-guarded IPC
+├── src-tauri/                    # Tauri v2 shell, strict CSP, dialog plugin & Dock Reopen
 ├── ui/                           # React 19 + TypeScript + Tailwind v4 frontend + tests
 └── SECURITY.md                   # Threat model, controls & residual risks
 ```

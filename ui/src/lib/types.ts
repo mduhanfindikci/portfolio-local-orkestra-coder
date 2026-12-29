@@ -2,6 +2,14 @@ export type Lane = "PLAN" | "THINK" | "BUILD" | "VERIFY" | "VOICE";
 
 export type RunStrategy = "auto" | "fast" | "deep_swarm" | "vibecoder";
 
+export type ExecutionMode = "approved" | "workspace_autonomous";
+
+export interface StageModelConfig {
+  planner?: string | null;
+  critic?: string | null;
+  builder?: string | null;
+}
+
 export interface RuntimeInfo {
   id: string;
   name: string;
@@ -51,6 +59,67 @@ export interface VibecoderArtifact {
   previewHtml?: string | null;
 }
 
+export interface BatchApplyItem {
+  relPath: string;
+  content: string;
+}
+
+export interface FileDiffPreview {
+  relPath: string;
+  existedBefore: boolean;
+  addedLines: number;
+  removedLines: number;
+  truncated: boolean;
+  unifiedDiff: string;
+}
+
+export interface ProjectEnvironment {
+  kind: "unity" | "rust" | "node" | "generic" | string;
+  unityVersion?: string | null;
+  installedApps: string[];
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  autoApprovedTools: string[];
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnlyHint: boolean;
+}
+
+export interface McpServerStatus {
+  id: string;
+  name: string;
+  status: string;
+  tools: McpToolInfo[];
+  lastError?: string | null;
+  stderrTail: string[];
+}
+
+export interface McpToolCallResult {
+  serverId: string;
+  toolName: string;
+  isError: boolean;
+  output: string;
+  truncated: boolean;
+}
+
+export interface PendingMcpApproval {
+  runId: string;
+  callId: string;
+  serverId: string;
+  toolName: string;
+  argumentsJson: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -63,6 +132,8 @@ export interface ChatMessage {
   brainSteps?: BrainStepStatus[];
   brainLogs?: BrainLogEntry[];
   artifacts?: VibecoderArtifact[];
+  batchId?: string | null;
+  batchFiles?: string[];
   elapsedMs?: number;
 }
 
@@ -95,6 +166,8 @@ export interface CheckpointRecord {
   filePath: string;
   workspacePath: string;
   existedBefore: boolean;
+  backupSha256?: string | null;
+  batchId?: string | null;
   label: string;
 }
 
@@ -118,6 +191,14 @@ export type EngineEvent =
       text: string;
     }
   | {
+      type: "agent_handoff";
+      run_id: string;
+      from_lane: Lane;
+      to_lane: Lane;
+      turn: number;
+      summary: string;
+    }
+  | {
       type: "chat_delta";
       run_id: string;
       delta: string;
@@ -126,6 +207,29 @@ export type EngineEvent =
       type: "artifact_ready";
       run_id: string;
       artifact: VibecoderArtifact;
+    }
+  | {
+      type: "batch_applied";
+      run_id: string;
+      batch_id: string;
+      files: string[];
+    }
+  | {
+      type: "mcp_tool_proposed";
+      run_id: string;
+      call_id: string;
+      server_id: string;
+      tool_name: string;
+      arguments_json: string;
+    }
+  | {
+      type: "mcp_tool_result";
+      run_id: string;
+      call_id: string;
+      server_id: string;
+      tool_name: string;
+      is_error: boolean;
+      output: string;
     }
   | {
       type: "voice_spoken";

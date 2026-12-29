@@ -1,21 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrainDrawer } from "./components/BrainDrawer";
 import { MessageContent } from "./components/MessageContent";
+import { ModelPickerPopover } from "./components/ModelPickerPopover";
 import { ProfessionModal } from "./components/ProfessionModal";
 import {
+  applyBatchFiles,
   applyVibecodeFile,
+  callMcpTool,
   cancelRun,
+  connectMcpServer,
+  deleteMcpServer,
+  detectProjectEnv,
+  disconnectMcpServer,
   discoverSystem,
   isTauriRuntime,
   listCheckpoints,
+  listMcpServers,
+  listMcpStatuses,
   listWorkspaceFiles,
   loadSessions,
+  openInDesktopApp,
+  pickWorkspaceFolder,
+  resolveMcpApproval,
+  saveMcpServer,
   saveSessions,
   setWorkspace,
   speakText,
   startRun,
   stopVoice,
   subscribeEngineEvents,
+  undoBatch,
   undoCheckpoint,
   verifyWorkspace,
 } from "./lib/bridge";
@@ -26,11 +40,18 @@ import {
 } from "./lib/professions";
 import {
   LANE_COLORS,
+  type BatchApplyItem,
   type ChatMessage,
   type ChatSession,
   type CheckpointRecord,
   type EngineEvent,
+  type ExecutionMode,
+  type McpServerConfig,
+  type McpServerStatus,
+  type PendingMcpApproval,
+  type ProjectEnvironment,
   type RunStrategy,
+  type StageModelConfig,
   type SystemSnapshot,
   type VibecoderArtifact,
   type WorkspaceFileEntry,
@@ -81,12 +102,21 @@ export function App() {
   const [input, setInput] = useState("");
   const [strategy, setStrategy] = useState<RunStrategy>("auto");
   const [preferredModel, setPreferredModel] = useState<string>("");
+  const [stageModels, setStageModels] = useState<StageModelConfig>({});
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("approved");
+  const [maxTurns, setMaxTurns] = useState<number>(2);
+  const [autoBuildCheckConfirmed, setAutoBuildCheckConfirmed] =
+    useState<boolean>(false);
+  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const [attachPickerOpen, setAttachPickerOpen] = useState<boolean>(false);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
-  const [drawerTab, setDrawerTab] = useState<"brain" | "vibecoder">("brain");
+  const [drawerTab, setDrawerTab] = useState<"brain" | "vibecoder" | "apps">(
+    "brain"
+  );
   const [inspectedMsgId, setInspectedMsgId] = useState<string | null>(null);
   const [selectedArtifact, setSelectedArtifact] =
     useState<VibecoderArtifact | null>(null);
@@ -94,7 +124,15 @@ export function App() {
 
   const [workspacePath, setWorkspacePath] = useState<string>("");
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [projectEnv, setProjectEnv] = useState<ProjectEnvironment | null>(null);
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [mcpStatuses, setMcpStatuses] = useState<McpServerStatus[]>([]);
+  const [enabledMcpServers, setEnabledMcpServers] = useState<string[]>([]);
+  const [pendingMcpApproval, setPendingMcpApproval] =
+    useState<PendingMcpApproval | null>(null);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
   const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
   const [verifying, setVerifying] = useState<boolean>(false);
@@ -140,9 +178,17 @@ export function App() {
       if (resolvedWs) {
         const files = await listWorkspaceFiles(resolvedWs).catch(() => []);
         setWorkspaceFiles(files);
+        const env = await detectProjectEnv(resolvedWs).catch(() => null);
+        setProjectEnv(env);
       }
       const cps = await listCheckpoints().catch(() => []);
       setCheckpoints(cps);
+      const [srvs, sts] = await Promise.all([
+        listMcpServers().catch(() => []),
+        listMcpStatuses().catch(() => []),
+      ]);
+      setMcpServers(srvs);
+      setMcpStatuses(sts);
     } catch (err) {
       setToast(String(err));
       setTimeout(() => setToast(null), 3500);
@@ -181,6 +227,33 @@ export function App() {
     let cleanup: (() => void) | null = null;
 
     subscribeEngineEvents((ev: EngineEvent) => {
+      if (ev.type === "mcp_tool_proposed") {
+        setPendingMcpApproval({
+          runId: ev.run_id,
+          callId: ev.call_id,
+          serverId: ev.server_id,
+          toolName: ev.tool_name,
+          argumentsJson: ev.arguments_json,
+        });
+        setDrawerOpen(true);
+      } else if (ev.type === "mcp_tool_result") {
+        setPendingMcpApproval((cur) =>
+          cur && cur.callId === ev.call_id ? null : cur
+        );
+      } else if (ev.type === "batch_applied") {
+        listCheckpoints()
+          .then((cps) => setCheckpoints(cps))
+          .catch(() => {});
+        setToast(
+          `Batch ${ev.batch_id}: ${ev.files.length} file(s) saved with SHA-256 backup`
+        );
+        setTimeout(() => setToast(null), 4000);
+      } else if (ev.type === "run_finished" || ev.type === "run_error") {
+        setPendingMcpApproval((cur) =>
+          cur && cur.runId === ev.run_id ? null : cur
+        );
+      }
+
       setSessions((prev) =>
         prev.map((sess) => {
           const hasTarget = sess.messages.some((m) => m.runId === ev.run_id);
@@ -223,6 +296,40 @@ export function App() {
                 return { ...msg, brainLogs: nextLogs };
               }
 
+              if (ev.type === "agent_handoff") {
+                const nextLogs = [
+                  ...(msg.brainLogs ?? []).slice(-199),
+                  {
+                    id: uid("ho"),
+                    lane: ev.to_lane,
+                    ts: nowTime(),
+                    text: `Handoff ${ev.from_lane} → ${ev.to_lane} (T${ev.turn}): ${ev.summary}`,
+                  },
+                ];
+                return { ...msg, brainLogs: nextLogs };
+              }
+
+              if (ev.type === "batch_applied") {
+                return {
+                  ...msg,
+                  batchId: ev.batch_id,
+                  batchFiles: ev.files,
+                };
+              }
+
+              if (ev.type === "mcp_tool_result") {
+                const nextLogs = [
+                  ...(msg.brainLogs ?? []).slice(-199),
+                  {
+                    id: uid("mcp"),
+                    lane: "BUILD" as const,
+                    ts: nowTime(),
+                    text: `MCP ${ev.server_id}:${ev.tool_name} (${ev.is_error ? "ERR" : "OK"}): ${ev.output.slice(0, 140)}`,
+                  },
+                ];
+                return { ...msg, brainLogs: nextLogs };
+              }
+
               if (ev.type === "chat_delta") {
                 return {
                   ...msg,
@@ -254,9 +361,7 @@ export function App() {
                 return {
                   ...msg,
                   streaming: false,
-                  content:
-                    msg.content ||
-                    `⚠️ ${ev.message}`,
+                  content: msg.content || `⚠️ ${ev.message}`,
                 };
               }
 
@@ -379,6 +484,12 @@ export function App() {
           voiceEnabled,
           workspacePath,
           history: historyPayload,
+          stageModels,
+          executionMode,
+          attachedFiles,
+          maxTurns,
+          autoBuildCheckConfirmed,
+          enabledMcpServers,
         });
       } catch (err) {
         setActiveRunId(null);
@@ -402,9 +513,15 @@ export function App() {
       activeProfession,
       activeRunId,
       activeSession,
+      attachedFiles,
+      autoBuildCheckConfirmed,
+      enabledMcpServers,
+      executionMode,
       input,
       lang,
+      maxTurns,
       preferredModel,
+      stageModels,
       strategy,
       voiceEnabled,
       workspacePath,
@@ -417,6 +534,91 @@ export function App() {
     setActiveSessionId(fresh.id);
     setInspectedMsgId(null);
     setSelectedArtifact(null);
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sessionId);
+      if (remaining.length === 0) {
+        const fresh = createEmptySession(activeProfession);
+        setActiveSessionId(fresh.id);
+        return [fresh];
+      }
+      if (activeSession.id === sessionId) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
+  const handleCommitRename = (sessionId: string) => {
+    const nextTitle = renameDraft.trim();
+    if (nextTitle) {
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, title: nextTitle } : s))
+      );
+    }
+    setRenamingSessionId(null);
+  };
+
+  const handlePickFolder = async () => {
+    const picked = await pickWorkspaceFolder();
+    if (picked) {
+      setAttachedFiles([]);
+      await refreshSystem(picked);
+    }
+  };
+
+  const handleApplyBatch = async (items: BatchApplyItem[], label: string) => {
+    try {
+      const [batchId, recs] = await applyBatchFiles(workspacePath, items, label);
+      setCheckpoints((prev) => [...recs.reverse(), ...prev]);
+      const files = await listWorkspaceFiles(workspacePath).catch(() => []);
+      setWorkspaceFiles(files);
+      setToast(`${batchId}: ${recs.length} file(s) saved with SHA-256 backup`);
+      setTimeout(() => setToast(null), 3500);
+    } catch (err) {
+      setToast(String(err));
+      setTimeout(() => setToast(null), 4000);
+    }
+  };
+
+  const handleUndoBatch = async (batchId: string) => {
+    try {
+      const restored = await undoBatch(batchId);
+      setCheckpoints((prev) => prev.filter((c) => c.batchId !== batchId));
+      const files = await listWorkspaceFiles(workspacePath).catch(() => []);
+      setWorkspaceFiles(files);
+      setToast(`Rolled back batch ${batchId} (${restored.length} file(s))`);
+      setTimeout(() => setToast(null), 3500);
+    } catch (err) {
+      setToast(String(err));
+    }
+  };
+
+  const handleOpenDesktopApp = async (
+    appId: "vscode" | "cursor" | "unity" | "finder",
+    relPath?: string
+  ) => {
+    try {
+      const msg = await openInDesktopApp(workspacePath, appId, relPath);
+      setToast(msg);
+      setTimeout(() => setToast(null), 2500);
+    } catch (err) {
+      setToast(String(err));
+      setTimeout(() => setToast(null), 3500);
+    }
+  };
+
+  const handleResolveMcpApproval = async (approved: boolean) => {
+    if (!pendingMcpApproval) return;
+    const { runId, callId } = pendingMcpApproval;
+    setPendingMcpApproval(null);
+    try {
+      await resolveMcpApproval(runId, callId, approved);
+    } catch (err) {
+      setToast(String(err));
+    }
   };
 
   const handleSelectProfession = (prof: ProfessionOption) => {
@@ -581,6 +783,30 @@ export function App() {
           <button
             type="button"
             onClick={() => {
+              if (drawerOpen && drawerTab === "apps") {
+                setDrawerOpen(false);
+              } else {
+                setDrawerTab("apps");
+                setDrawerOpen(true);
+              }
+            }}
+            className={`hidden h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors md:flex ${
+              drawerOpen && drawerTab === "apps"
+                ? "border-lane-plan bg-lane-plan/15 text-lane-plan"
+                : "border-subtle bg-canvas text-ink-secondary hover:border-strong hover:text-ink-primary"
+            }`}
+          >
+            <span>Apps & MCP</span>
+            {mcpStatuses.length > 0 && (
+              <span className="rounded border border-lane-build/40 bg-lane-build/15 px-1 font-mono text-[10px] text-lane-build">
+                {mcpStatuses.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               if (drawerOpen && drawerTab === "brain") {
                 setDrawerOpen(false);
               } else {
@@ -665,8 +891,24 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => void handlePickFolder()}
+              className="mt-2 flex w-full items-center justify-between rounded-xl border border-subtle bg-canvas px-3 py-2 text-[12px] font-medium text-ink-secondary hover:border-lane-build/70 hover:text-ink-primary"
+              title={workspacePath}
+            >
+              <span className="truncate">
+                {lang === "tr" ? "Klasör Seç (Finder)" : "Choose Folder"}
+              </span>
+              {projectEnv && projectEnv.kind !== "generic" && (
+                <span className="ml-1.5 shrink-0 rounded border border-subtle bg-surface px-1.5 py-0.5 font-mono text-[9.5px] text-lane-think">
+                  {projectEnv.kind.toUpperCase()}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setProfModalOpen(true)}
-              className="mt-2 flex w-full items-center justify-between rounded-xl border border-subtle bg-canvas px-3 py-2 text-[12px] font-medium text-ink-secondary hover:border-lane-plan/70 hover:text-ink-primary"
+              className="mt-1.5 flex w-full items-center justify-between rounded-xl border border-subtle bg-canvas px-3 py-2 text-[12px] font-medium text-ink-secondary hover:border-lane-plan/70 hover:text-ink-primary"
             >
               <span>{t.professionsBtn}</span>
               <kbd className="rounded border border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-lane-plan">
@@ -681,27 +923,72 @@ export function App() {
             <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
               {sessions.map((s) => {
                 const isCur = s.id === activeSession.id;
+                const isRenaming = renamingSessionId === s.id;
                 return (
-                  <button
+                  <div
                     key={s.id}
-                    type="button"
-                    onClick={() => setActiveSessionId(s.id)}
-                    className={`block w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                    className={`group rounded-lg px-2.5 py-2 transition-colors ${
                       isCur
                         ? "bg-elevated text-ink-primary"
                         : "text-ink-secondary hover:bg-canvas/70 hover:text-ink-primary"
                     }`}
                   >
-                    <div className="truncate text-[12.5px] font-medium">
-                      {s.title}
-                    </div>
-                    <div className="mt-0.5 flex items-center justify-between text-[10.5px] text-ink-muted">
-                      <span className="truncate">{s.professionName}</span>
-                      <span className="ml-2 shrink-0 font-mono">
-                        {s.updatedAt}
-                      </span>
-                    </div>
-                  </button>
+                    {isRenaming ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleCommitRename(s.id);
+                        }}
+                      >
+                        <input
+                          autoFocus
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onBlur={() => handleCommitRename(s.id)}
+                          className="w-full rounded border border-lane-plan bg-input px-1.5 py-0.5 text-[12px] text-ink-primary focus:outline-none"
+                        />
+                      </form>
+                    ) : (
+                      <div className="flex items-start justify-between gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setActiveSessionId(s.id)}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="truncate text-[12.5px] font-medium">
+                            {s.title}
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between text-[10.5px] text-ink-muted">
+                            <span className="truncate">{s.professionName}</span>
+                            <span className="ml-2 shrink-0 font-mono">
+                              {s.updatedAt}
+                            </span>
+                          </div>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingSessionId(s.id);
+                              setRenameDraft(s.title);
+                            }}
+                            className="rounded px-1 text-[11px] text-ink-muted hover:text-ink-primary"
+                            title={lang === "tr" ? "Yeniden adlandır" : "Rename"}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSession(s.id)}
+                            className="rounded px-1 text-[11px] text-ink-muted hover:text-lane-err"
+                            title={lang === "tr" ? "Sil" : "Delete"}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -876,6 +1163,17 @@ export function App() {
                           </div>
 
                           <div className="flex shrink-0 items-center gap-2">
+                            {msg.batchId && (
+                              <button
+                                type="button"
+                                onClick={() => void handleUndoBatch(msg.batchId!)}
+                                className="rounded-md border border-lane-plan/60 bg-lane-plan/15 px-2 py-0.5 font-mono text-[11px] font-medium text-lane-plan hover:bg-lane-plan/25"
+                              >
+                                {lang === "tr"
+                                  ? `Grubu Geri Al (${msg.batchFiles?.length ?? 0})`
+                                  : `Rollback Batch (${msg.batchFiles?.length ?? 0})`}
+                              </button>
+                            )}
                             {!msg.streaming && msg.content && (
                               <button
                                 type="button"
@@ -951,6 +1249,69 @@ export function App() {
               }}
               className="mx-auto max-w-[780px] rounded-2xl border border-strong bg-surface p-2.5 focus-within:border-lane-plan/80"
             >
+              {/* Attached Workspace Files Bar (@file context) */}
+              {(attachedFiles.length > 0 || attachPickerOpen) && (
+                <div className="mb-2 space-y-1.5 border-b border-subtle pb-2">
+                  {attachedFiles.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {attachedFiles.map((rel) => (
+                        <span
+                          key={rel}
+                          className="inline-flex items-center gap-1 rounded-md border border-lane-think/40 bg-lane-think/10 px-2 py-0.5 font-mono text-[11px] text-lane-think"
+                        >
+                          <span>@{rel}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAttachedFiles((prev) =>
+                                prev.filter((f) => f !== rel)
+                              )
+                            }
+                            className="text-ink-muted hover:text-lane-err"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {attachPickerOpen && (
+                    <div className="max-h-36 overflow-y-auto rounded-lg border border-subtle bg-canvas p-1.5 font-mono text-[11px]">
+                      {workspaceFiles
+                        .filter((f) => !f.isDir)
+                        .slice(0, 40)
+                        .map((f) => {
+                          const picked = attachedFiles.includes(f.relPath);
+                          return (
+                            <button
+                              key={f.relPath}
+                              type="button"
+                              disabled={!picked && attachedFiles.length >= 6}
+                              onClick={() =>
+                                setAttachedFiles((prev) =>
+                                  picked
+                                    ? prev.filter((x) => x !== f.relPath)
+                                    : [...prev, f.relPath]
+                                )
+                              }
+                              className={`flex w-full items-center justify-between rounded px-2 py-1 text-left ${
+                                picked
+                                  ? "bg-lane-think/15 text-lane-think"
+                                  : "text-ink-secondary hover:bg-elevated"
+                              }`}
+                            >
+                              <span className="truncate">{f.relPath}</span>
+                              <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
+                                {picked ? "✓" : "+"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <textarea
                 rows={2}
                 value={input}
@@ -989,30 +1350,39 @@ export function App() {
                     )}
                   </div>
 
-                  <select
-                    aria-label="Local model override"
-                    value={preferredModel}
-                    onChange={(e) => setPreferredModel(e.target.value)}
-                    className="h-7 max-w-[190px] rounded-lg border border-subtle bg-canvas px-2 font-mono text-[11px] text-ink-secondary focus:border-lane-plan focus:outline-none"
+                  <ModelPickerPopover
+                    lang={lang}
+                    ollamaOnline={system?.ollamaOnline ?? false}
+                    memoryGb={system?.memoryGb ?? 0}
+                    readyModels={readyModels}
+                    preferredModel={preferredModel}
+                    onPreferredModelChange={setPreferredModel}
+                    stageModels={stageModels}
+                    onStageModelsChange={setStageModels}
+                    executionMode={executionMode}
+                    onExecutionModeChange={setExecutionMode}
+                    maxTurns={maxTurns}
+                    onMaxTurnsChange={setMaxTurns}
+                    autoBuildCheckConfirmed={autoBuildCheckConfirmed}
+                    onAutoBuildCheckChange={setAutoBuildCheckConfirmed}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setAttachPickerOpen((v) => !v)}
+                    className={`h-7 rounded-lg border px-2 font-mono text-[11px] transition-colors ${
+                      attachPickerOpen || attachedFiles.length > 0
+                        ? "border-lane-think/60 bg-lane-think/10 text-lane-think"
+                        : "border-subtle bg-canvas text-ink-secondary hover:border-strong hover:text-ink-primary"
+                    }`}
+                    title={
+                      lang === "tr"
+                        ? "Aktif klasörden en fazla 6 dosya ekle"
+                        : "Attach up to 6 workspace files as context"
+                    }
                   >
-                    <option value="">{t.modelAuto}</option>
-                    {readyModels.map((m) => {
-                      const isExternal = m.capabilities.includes("external_api");
-                      const tag = isExternal
-                        ? lang === "tr"
-                          ? " [HARİCİ/CLI]"
-                          : " [EXTERNAL CLI]"
-                        : lang === "tr"
-                          ? " [YEREL]"
-                          : " [LOCAL]";
-                      return (
-                        <option key={m.id} value={m.id}>
-                          {m.name}
-                          {tag}
-                        </option>
-                      );
-                    })}
-                  </select>
+                    + @file{attachedFiles.length > 0 ? ` (${attachedFiles.length})` : ""}
+                  </button>
                 </div>
 
                 {activeRunId ? (
@@ -1054,14 +1424,54 @@ export function App() {
           onSelectArtifact={setSelectedArtifact}
           workspacePath={workspacePath}
           onWorkspacePathChange={setWorkspacePath}
+          onPickWorkspaceFolder={handlePickFolder}
           workspaceFiles={workspaceFiles}
           onRefreshFiles={() => refreshSystem(workspacePath)}
           checkpoints={checkpoints}
           onApplyArtifact={handleApplyFile}
+          onApplyBatch={handleApplyBatch}
           onUndoCheckpoint={handleUndo}
+          onUndoBatch={handleUndoBatch}
           onVerifyWorkspace={handleVerifyProject}
           verifyingWorkspace={verifying}
           verifyOutput={verifyOutput}
+          pendingMcpApproval={pendingMcpApproval}
+          onResolveMcpApproval={handleResolveMcpApproval}
+          projectEnv={projectEnv}
+          onOpenDesktopApp={handleOpenDesktopApp}
+          mcpServers={mcpServers}
+          mcpStatuses={mcpStatuses}
+          enabledMcpServers={enabledMcpServers}
+          onToggleEnabledMcpServer={(id) =>
+            setEnabledMcpServers((prev) =>
+              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+            )
+          }
+          onSaveMcpServer={async (cfg) => {
+            const next = await saveMcpServer(cfg);
+            setMcpServers(next);
+          }}
+          onDeleteMcpServer={async (id) => {
+            const next = await deleteMcpServer(id);
+            setMcpServers(next);
+            setMcpStatuses((prev) => prev.filter((s) => s.id !== id));
+            setEnabledMcpServers((prev) => prev.filter((x) => x !== id));
+          }}
+          onConnectMcpServer={async (id) => {
+            const st = await connectMcpServer(id);
+            setMcpStatuses((prev) => [
+              ...prev.filter((s) => s.id !== id),
+              st,
+            ]);
+            setEnabledMcpServers((prev) =>
+              prev.includes(id) ? prev : [...prev, id]
+            );
+          }}
+          onDisconnectMcpServer={async (id) => {
+            await disconnectMcpServer(id);
+            setMcpStatuses((prev) => prev.filter((s) => s.id !== id));
+          }}
+          onCallMcpTool={callMcpTool}
           toast={toast}
         />
       </div>
