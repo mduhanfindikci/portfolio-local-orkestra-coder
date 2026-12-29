@@ -4,15 +4,21 @@ use plm_core::checkpoint::{
     undo_checkpoint, validate_workspace_root,
 };
 use plm_core::cli_runner::CancelSignal;
-use plm_core::desktop_bridge::{detect_project_environment, open_workspace_in_app};
+use plm_core::desktop_bridge::{
+    desktop_dir, detect_git_status, detect_project_environment, open_workspace_in_app,
+};
 use plm_core::discovery::discover_system_cached;
 use plm_core::mcp_client::{load_mcp_servers, save_mcp_servers, McpManager};
-use plm_core::memory::{load_sessions_json, save_sessions_json};
-use plm_core::orchestrator::{execute_run_with_mcp, verify_workspace_project, McpApprovalHub};
+use plm_core::memory::{
+    load_recent_workspaces, load_sessions_json, record_recent_workspace, save_sessions_json,
+};
+use plm_core::orchestrator::{
+    execute_run_with_mcp, load_project_rules, verify_workspace_project, McpApprovalHub,
+};
 use plm_core::types::{
-    BatchApplyItem, CheckpointRecord, EngineEvent, FileDiffPreview, McpServerConfig,
-    McpServerStatus, McpToolCallResult, ProjectEnvironment, ProjectVerificationResult, RunRequest,
-    SystemSnapshot, WorkspaceFileEntry,
+    BatchApplyItem, CheckpointRecord, EngineEvent, FileDiffPreview, GitStatusSummary,
+    McpServerConfig, McpServerStatus, McpToolCallResult, ProjectEnvironment,
+    ProjectVerificationResult, RunRequest, SystemSnapshot, WorkspaceFileEntry,
 };
 use plm_core::voice::VoiceController;
 use std::collections::HashMap;
@@ -63,21 +69,41 @@ fn require_authorized_workspace(
 
 #[tauri::command]
 async fn cmd_discover_system(
-    state: State<'_, AppState>,
     workspace: Option<String>,
     force_refresh: Option<bool>,
 ) -> Result<SystemSnapshot, String> {
+    // Workspace Trust: discovery NEVER silently auto-authorizes a folder on boot.
+    // The user must explicitly select/trust a folder via `cmd_set_workspace`.
     let snap = discover_system_cached(workspace, force_refresh.unwrap_or(false)).await;
-    if let Ok(canon) = validate_workspace_root(&snap.workspace_path) {
-        let mut guard = state
-            .authorized_workspace
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.is_none() {
-            *guard = Some(canon);
-        }
-    }
     Ok(snap)
+}
+
+#[tauri::command]
+fn cmd_get_desktop_dir() -> Option<String> {
+    desktop_dir()
+}
+
+#[tauri::command]
+fn cmd_list_recent_workspaces() -> Vec<String> {
+    load_recent_workspaces()
+}
+
+#[tauri::command]
+fn cmd_get_git_status(
+    state: State<'_, AppState>,
+    workspace: String,
+) -> Result<GitStatusSummary, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    detect_git_status(&auth)
+}
+
+#[tauri::command]
+fn cmd_check_project_rules(
+    state: State<'_, AppState>,
+    workspace: String,
+) -> Result<Option<String>, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    Ok(load_project_rules(&auth).map(|(src, _)| src))
 }
 
 #[tauri::command]
@@ -114,6 +140,8 @@ fn cmd_set_workspace(state: State<'_, AppState>, workspace: String) -> Result<St
         .unwrap_or_else(|p| p.into_inner());
     let resolved = canon.to_string_lossy().to_string();
     *guard = Some(canon);
+    drop(guard);
+    let _ = record_recent_workspace(&resolved);
     Ok(resolved)
 }
 
@@ -246,7 +274,7 @@ fn cmd_list_workspace_files(
     workspace: String,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
     let auth = require_authorized_workspace(&state, &workspace)?;
-    list_workspace_files(&auth, 200)
+    list_workspace_files(&auth, 500)
 }
 
 #[tauri::command]
@@ -447,6 +475,10 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             cmd_discover_system,
+            cmd_get_desktop_dir,
+            cmd_list_recent_workspaces,
+            cmd_get_git_status,
+            cmd_check_project_rules,
             cmd_detect_project_env,
             cmd_set_workspace,
             cmd_verify_workspace,
