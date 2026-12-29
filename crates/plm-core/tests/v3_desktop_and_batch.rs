@@ -1,6 +1,11 @@
+use plm_core::checkpoint::{
+    apply_batch_with_checkpoints_in, compute_unified_diff, preview_workspace_diff,
+    undo_batch_checkpoints_in,
+};
 use plm_core::desktop_bridge::{detect_project_environment, validate_desktop_launch};
+use plm_core::types::BatchApplyItem;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -84,4 +89,125 @@ fn desktop_bridge_rejects_disallowed_app_and_symlink_escape() {
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn compute_unified_diff_counts_additions_removals_and_enforces_line_cap() {
+    let diff = compute_unified_diff("a\nb\nc\n", "a\nx\nc\nd\n", "src/lib.rs", true);
+    assert_eq!(diff.rel_path, "src/lib.rs");
+    assert!(diff.existed_before);
+    assert_eq!(diff.added_lines, 2);
+    assert_eq!(diff.removed_lines, 1);
+    assert!(!diff.truncated);
+    assert!(diff.unified_diff.contains("-b"));
+    assert!(diff.unified_diff.contains("+x"));
+    assert!(diff.unified_diff.contains("+d"));
+
+    // Large input beyond 5000-line cap must truncate cleanly without panic.
+    let huge_old = "line\n".repeat(5500);
+    let huge_new = "other\n".repeat(5500);
+    let capped = compute_unified_diff(&huge_old, &huge_new, "big.txt", true);
+    assert!(capped.truncated);
+}
+
+#[test]
+fn batch_apply_prevalidates_all_targets_before_mutating_disk() {
+    let ws = make_temp_dir("batch-preval");
+    let data = make_temp_dir("batch-preval-data");
+
+    let items = vec![
+        BatchApplyItem {
+            rel_path: "src/ok.txt".to_string(),
+            content: "should not be written".to_string(),
+        },
+        BatchApplyItem {
+            rel_path: "../escape.txt".to_string(),
+            content: "bad".to_string(),
+        },
+    ];
+
+    let res =
+        apply_batch_with_checkpoints_in(&data, ws.to_str().unwrap(), &items, "invalid batch", None);
+    assert!(res.is_err());
+    // Entry #1 MUST NOT have been created on disk!
+    assert!(!ws.join("src/ok.txt").exists());
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[test]
+fn multi_turn_same_file_batch_rollback_restores_exact_pre_run_state() {
+    let ws = make_temp_dir("batch-multi");
+    let data = make_temp_dir("batch-multi-data");
+
+    let existing = ws.join("a.sh");
+    fs::write(&existing, "#!/bin/sh\necho orig\n").unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Preview diff on existing file
+    let preview = preview_workspace_diff(ws.to_str().unwrap(), "a.sh", "#!/bin/sh\necho turn1\n")
+        .expect("preview diff");
+    assert!(preview.existed_before);
+    assert_eq!(preview.added_lines, 1);
+    assert_eq!(preview.removed_lines, 1);
+
+    // Turn 1: update existing a.sh + create brand-new b.txt under a fresh batch_id.
+    let (batch_id, turn1_recs) = apply_batch_with_checkpoints_in(
+        &data,
+        ws.to_str().unwrap(),
+        &[
+            BatchApplyItem {
+                rel_path: "a.sh".to_string(),
+                content: "#!/bin/sh\necho turn1\n".to_string(),
+            },
+            BatchApplyItem {
+                rel_path: "b.txt".to_string(),
+                content: "turn1 new file".to_string(),
+            },
+        ],
+        "turn 1",
+        None,
+    )
+    .expect("turn 1 apply");
+    assert_eq!(turn1_recs.len(), 2);
+
+    // Turn 2: overwrite newly created b.txt again under the SAME batch_id!
+    let (batch_id_2, turn2_recs) = apply_batch_with_checkpoints_in(
+        &data,
+        ws.to_str().unwrap(),
+        &[BatchApplyItem {
+            rel_path: "b.txt".to_string(),
+            content: "turn2 refined file".to_string(),
+        }],
+        "turn 2",
+        Some(&batch_id),
+    )
+    .expect("turn 2 apply");
+    assert_eq!(batch_id_2, batch_id);
+    assert_eq!(turn2_recs.len(), 1);
+    assert_eq!(
+        fs::read_to_string(ws.join("b.txt")).unwrap(),
+        "turn2 refined file"
+    );
+
+    // Reverse-order batch rollback must restore a.sh (with 0o755!) AND cleanly delete b.txt!
+    let restored = undo_batch_checkpoints_in(&data, &batch_id).expect("undo batch");
+    assert_eq!(restored.len(), 3);
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        "#!/bin/sh\necho orig\n"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&existing)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(!ws.join("b.txt").exists());
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&data);
 }

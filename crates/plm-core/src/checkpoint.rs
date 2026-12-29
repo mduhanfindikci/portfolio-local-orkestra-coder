@@ -1,4 +1,4 @@
-use crate::types::{CheckpointRecord, WorkspaceFileEntry};
+use crate::types::{BatchApplyItem, CheckpointRecord, FileDiffPreview, WorkspaceFileEntry};
 use chrono::Utc;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -6,6 +6,9 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
+
+const MAX_DIFF_LINES: usize = 5_000;
+const MAX_LCS_CELLS: usize = 400_000;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -583,4 +586,451 @@ pub fn undo_checkpoint_in(data_dir: &Path, checkpoint_id: &str) -> Result<String
     }
 
     Ok(rec.file_path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Context(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
+}
+
+/// Computes a bounded pure-Rust line-level unified diff between `old` and `new`.
+pub fn compute_unified_diff(
+    old: &str,
+    new: &str,
+    rel_path: &str,
+    existed_before: bool,
+) -> FileDiffPreview {
+    let all_old: Vec<&str> = old.lines().collect();
+    let all_new: Vec<&str> = new.lines().collect();
+    let total_lines = all_old.len() + all_new.len();
+    let truncated = total_lines > MAX_DIFF_LINES;
+
+    let old_slice: &[&str] = if truncated {
+        &all_old[..all_old.len().min(MAX_DIFF_LINES / 2)]
+    } else {
+        &all_old
+    };
+    let new_slice: &[&str] = if truncated {
+        &all_new[..all_new.len().min(MAX_DIFF_LINES / 2)]
+    } else {
+        &all_new
+    };
+
+    // Trim matching prefix & suffix lines to keep LCS compact on real edits.
+    let mut prefix = 0usize;
+    while prefix < old_slice.len()
+        && prefix < new_slice.len()
+        && old_slice[prefix] == new_slice[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix + prefix < old_slice.len()
+        && suffix + prefix < new_slice.len()
+        && old_slice[old_slice.len() - 1 - suffix] == new_slice[new_slice.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mid_old = &old_slice[prefix..old_slice.len() - suffix];
+    let mid_new = &new_slice[prefix..new_slice.len() - suffix];
+
+    let mut ops: Vec<DiffOp<'_>> = Vec::with_capacity(old_slice.len() + new_slice.len());
+    for line in &old_slice[..prefix] {
+        ops.push(DiffOp::Context(line));
+    }
+
+    let mut added_lines = 0usize;
+    let mut removed_lines = 0usize;
+
+    if mid_old.len().saturating_mul(mid_new.len()) <= MAX_LCS_CELLS {
+        let m = mid_old.len();
+        let n = mid_new.len();
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let stride = n + 1;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                if mid_old[i] == mid_new[j] {
+                    dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+                } else {
+                    dp[i * stride + j] = dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)]);
+                }
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m && j < n {
+            if mid_old[i] == mid_new[j] {
+                ops.push(DiffOp::Context(mid_old[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                ops.push(DiffOp::Remove(mid_old[i]));
+                removed_lines += 1;
+                i += 1;
+            } else {
+                ops.push(DiffOp::Add(mid_new[j]));
+                added_lines += 1;
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(DiffOp::Remove(mid_old[i]));
+            removed_lines += 1;
+            i += 1;
+        }
+        while j < n {
+            ops.push(DiffOp::Add(mid_new[j]));
+            added_lines += 1;
+            j += 1;
+        }
+    } else {
+        for line in mid_old {
+            ops.push(DiffOp::Remove(line));
+            removed_lines += 1;
+        }
+        for line in mid_new {
+            ops.push(DiffOp::Add(line));
+            added_lines += 1;
+        }
+    }
+
+    for line in &old_slice[old_slice.len() - suffix..] {
+        ops.push(DiffOp::Context(line));
+    }
+
+    // Format compact unified diff keeping up to 3 context lines around changes.
+    let mut out = String::new();
+    let old_label = if existed_before {
+        format!("a/{rel_path}")
+    } else {
+        "/dev/null".to_string()
+    };
+    out.push_str(&format!("--- {old_label}\n+++ b/{rel_path}\n"));
+
+    let changed_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| match op {
+            DiffOp::Context(_) => None,
+            DiffOp::Remove(_) | DiffOp::Add(_) => Some(idx),
+        })
+        .collect();
+
+    if changed_indices.is_empty() {
+        out.push_str("(No changes)\n");
+    } else {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for idx in changed_indices {
+            let start = idx.saturating_sub(3);
+            let end = (idx + 4).min(ops.len());
+            if let Some(last) = ranges.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            ranges.push((start, end));
+        }
+        for (start, end) in ranges {
+            out.push_str(&format!("@@ -{} +{} @@\n", start + 1, start + 1));
+            for op in &ops[start..end] {
+                match op {
+                    DiffOp::Context(l) => {
+                        out.push(' ');
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                    DiffOp::Remove(l) => {
+                        out.push('-');
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                    DiffOp::Add(l) => {
+                        out.push('+');
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+
+    if truncated {
+        out.push_str("... (diff truncated at 5000-line safety cap)\n");
+    }
+
+    FileDiffPreview {
+        rel_path: rel_path.to_string(),
+        existed_before,
+        added_lines,
+        removed_lines,
+        truncated,
+        unified_diff: out,
+    }
+}
+
+/// Computes a unified diff preview for a proposed edit against the current workspace file.
+pub fn preview_workspace_diff(
+    workspace: &str,
+    rel_path: &str,
+    new_content: &str,
+) -> Result<FileDiffPreview, String> {
+    let canonical_root = validate_workspace_root(workspace)?;
+    let target = safe_join_canonical(&canonical_root, rel_path)?;
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to diff symlink.".to_string());
+            }
+            let prev = fs::read_to_string(&target)
+                .map_err(|e| format!("Failed to read existing file for diff: {e}"))?;
+            Ok(compute_unified_diff(&prev, new_content, rel_path, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(compute_unified_diff("", new_content, rel_path, false))
+        }
+        Err(e) => Err(format!("Cannot inspect target path: {e}")),
+    }
+}
+
+pub fn apply_batch_with_checkpoints(
+    workspace: &str,
+    items: &[BatchApplyItem],
+    label: &str,
+    existing_batch_id: Option<&str>,
+) -> Result<(String, Vec<CheckpointRecord>), String> {
+    let data_dir = app_data_dir()?;
+    apply_batch_with_checkpoints_in(&data_dir, workspace, items, label, existing_batch_id)
+}
+
+/// Atomically pre-validates and applies multiple files under a shared `batch_id`.
+/// If any path fails validation, zero files are modified. If a write fails mid-batch,
+/// all earlier writes in the call are rolled back immediately.
+pub fn apply_batch_with_checkpoints_in(
+    data_dir: &Path,
+    workspace: &str,
+    items: &[BatchApplyItem],
+    label: &str,
+    existing_batch_id: Option<&str>,
+) -> Result<(String, Vec<CheckpointRecord>), String> {
+    if items.is_empty() {
+        return Err("Batch apply requires at least one file.".to_string());
+    }
+
+    let _guard = lock_checkpoints();
+    let canonical_root = validate_workspace_root(workspace)?;
+    let cp_dir = checkpoints_dir_in(data_dir)?;
+
+    // Phase 1: Validate EVERY item before touching disk.
+    for item in items {
+        if item.content.len() > MAX_WRITE_BYTES {
+            return Err(format!(
+                "File '{}' exceeds maximum allowed size ({} MB).",
+                item.rel_path,
+                MAX_WRITE_BYTES / (1024 * 1024)
+            ));
+        }
+        let target = safe_join_canonical(&canonical_root, &item.rel_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refusing to overwrite symlink: {}", item.rel_path));
+            }
+        }
+    }
+
+    let batch_id = existing_batch_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("batch-{}", &Uuid::new_v4().to_string()[..8]));
+
+    let mut applied: Vec<(CheckpointRecord, PathBuf, PathBuf)> = Vec::with_capacity(items.len());
+
+    // Phase 2: Backup + atomic write each file; roll back on any failure.
+    for item in items {
+        let id = format!("cp-{}", &Uuid::new_v4().to_string()[..8]);
+        let target = match safe_join_canonical(&canonical_root, &item.rel_path) {
+            Ok(t) => t,
+            Err(e) => {
+                rollback_in_flight(&applied);
+                return Err(e);
+            }
+        };
+
+        let existed_before = match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    rollback_in_flight(&applied);
+                    return Err(format!("Refusing to overwrite symlink: {}", item.rel_path));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                rollback_in_flight(&applied);
+                return Err(format!("Cannot inspect target '{}': {e}", item.rel_path));
+            }
+        };
+
+        let backup_file = cp_dir.join(format!("{id}.bak"));
+        let mut backup_sha256: Option<String> = None;
+
+        if existed_before {
+            match fs::read(&target) {
+                Ok(prev) => {
+                    backup_sha256 = Some(sha256_hex(&prev));
+                    if let Err(e) = atomic_write_bytes(&backup_file, &prev) {
+                        rollback_in_flight(&applied);
+                        return Err(format!("Backup write failed for '{}': {e}", item.rel_path));
+                    }
+                }
+                Err(e) => {
+                    rollback_in_flight(&applied);
+                    return Err(format!("Backup read failed for '{}': {e}", item.rel_path));
+                }
+            }
+        }
+
+        if let Err(e) = atomic_write_bytes(&target, item.content.as_bytes()) {
+            if existed_before {
+                let _ = fs::remove_file(&backup_file);
+            }
+            rollback_in_flight(&applied);
+            return Err(format!("Atomic write failed for '{}': {e}", item.rel_path));
+        }
+
+        let rec = CheckpointRecord {
+            id,
+            created_at: Utc::now().format("%H:%M:%S").to_string(),
+            file_path: item.rel_path.clone(),
+            workspace_path: canonical_root.to_string_lossy().to_string(),
+            existed_before,
+            backup_sha256,
+            batch_id: Some(batch_id.clone()),
+            label: label.to_string(),
+        };
+        applied.push((rec, target, backup_file));
+    }
+
+    let mut records = list_checkpoints_in(data_dir);
+    let mut created_records = Vec::with_capacity(applied.len());
+    // Insert in application order at front so newest entry sits at index 0 for reverse undo.
+    for (rec, _, _) in &applied {
+        records.insert(0, rec.clone());
+        created_records.push(rec.clone());
+    }
+
+    if records.len() > MAX_CHECKPOINTS {
+        for evicted in records.drain(MAX_CHECKPOINTS..) {
+            let old_bak = cp_dir.join(format!("{}.bak", evicted.id));
+            let _ = fs::remove_file(old_bak);
+        }
+    }
+
+    if let Err(e) = save_index_in(data_dir, &records) {
+        rollback_in_flight(&applied);
+        return Err(e);
+    }
+
+    Ok((batch_id, created_records))
+}
+
+fn rollback_in_flight(applied: &[(CheckpointRecord, PathBuf, PathBuf)]) {
+    for (rec, target, backup_file) in applied.iter().rev() {
+        if rec.existed_before {
+            if let Ok(prev) = fs::read(backup_file) {
+                let _ = atomic_write_bytes(target, &prev);
+            }
+            let _ = fs::remove_file(backup_file);
+        } else {
+            let _ = fs::remove_file(target);
+        }
+    }
+}
+
+pub fn undo_batch_checkpoints(batch_id: &str) -> Result<Vec<String>, String> {
+    let data_dir = app_data_dir()?;
+    undo_batch_checkpoints_in(&data_dir, batch_id)
+}
+
+/// Restores all checkpoints belonging to `batch_id` in reverse chronological order
+/// after pre-verifying every backup file's SHA-256 integrity.
+pub fn undo_batch_checkpoints_in(data_dir: &Path, batch_id: &str) -> Result<Vec<String>, String> {
+    let _guard = lock_checkpoints();
+    let cp_dir = checkpoints_dir_in(data_dir)?;
+    let mut records = list_checkpoints_in(data_dir);
+
+    let batch_records: Vec<CheckpointRecord> = records
+        .iter()
+        .filter(|r| r.batch_id.as_deref() == Some(batch_id))
+        .cloned()
+        .collect();
+
+    if batch_records.is_empty() {
+        return Err(format!("No checkpoints found for batch '{batch_id}'."));
+    }
+
+    // Phase 1: Pre-verify ALL targets and backup SHA-256 digests before touching disk.
+    let mut verified_steps: Vec<(CheckpointRecord, PathBuf, Option<Vec<u8>>, PathBuf)> =
+        Vec::with_capacity(batch_records.len());
+
+    for rec in &batch_records {
+        let canonical_root = validate_workspace_root(&rec.workspace_path)?;
+        let target = safe_join_canonical(&canonical_root, &rec.file_path)?;
+        let backup_file = cp_dir.join(format!("{}.bak", rec.id));
+        let prev_bytes = if rec.existed_before {
+            let prev = fs::read(&backup_file)
+                .map_err(|e| format!("Backup missing for '{}': {e}", rec.file_path))?;
+            if let Some(expected_hash) = &rec.backup_sha256 {
+                let actual_hash = sha256_hex(&prev);
+                if &actual_hash != expected_hash {
+                    return Err(format!(
+                        "Backup integrity check failed for '{}' (expected {expected_hash}, got {actual_hash}); aborting batch rollback.",
+                        rec.file_path
+                    ));
+                }
+            }
+            Some(prev)
+        } else {
+            None
+        };
+        verified_steps.push((rec.clone(), target, prev_bytes, backup_file));
+    }
+
+    // Phase 2: Restore in newest-first order (already ordered newest-first in index).
+    let mut restored_paths = Vec::with_capacity(verified_steps.len());
+    for (rec, target, prev_bytes, _) in &verified_steps {
+        if let Some(bytes) = prev_bytes {
+            atomic_write_bytes(target, bytes)
+                .map_err(|e| format!("Atomic restore failed for '{}': {e}", rec.file_path))?;
+        } else if let Ok(meta) = fs::symlink_metadata(target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to remove symlink during batch rollback: {}",
+                    rec.file_path
+                ));
+            }
+            fs::remove_file(target).map_err(|e| {
+                format!(
+                    "Failed to remove created file '{}' during batch rollback: {e}",
+                    rec.file_path
+                )
+            })?;
+        }
+        restored_paths.push(rec.file_path.clone());
+    }
+
+    records.retain(|r| r.batch_id.as_deref() != Some(batch_id));
+    save_index_in(data_dir, &records)?;
+
+    for (rec, _, _, backup_file) in &verified_steps {
+        if rec.existed_before {
+            let _ = fs::remove_file(backup_file);
+        }
+    }
+
+    Ok(restored_paths)
 }
