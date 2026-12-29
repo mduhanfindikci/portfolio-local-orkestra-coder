@@ -89,12 +89,12 @@ fn cmd_list_recent_workspaces() -> Vec<String> {
 }
 
 #[tauri::command]
-fn cmd_get_git_status(
+async fn cmd_get_git_status(
     state: State<'_, AppState>,
     workspace: String,
 ) -> Result<GitStatusSummary, String> {
     let auth = require_authorized_workspace(&state, &workspace)?;
-    detect_git_status(&auth)
+    detect_git_status(&auth).await
 }
 
 #[tauri::command]
@@ -140,7 +140,7 @@ fn cmd_set_workspace(state: State<'_, AppState>, workspace: String) -> Result<St
         .unwrap_or_else(|p| p.into_inner());
     let resolved = canon.to_string_lossy().to_string();
     *guard = Some(canon);
-    drop(guard);
+    // Keep authorized_workspace lock while recording recent list so concurrent switches stay ordered.
     let _ = record_recent_workspace(&resolved);
     Ok(resolved)
 }

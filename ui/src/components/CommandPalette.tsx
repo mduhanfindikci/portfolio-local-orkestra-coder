@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Lang } from "../lib/i18n";
+import { filterPaletteCommands } from "../lib/v4Helpers";
 
 export interface PaletteCommand {
   id: string;
@@ -29,16 +30,10 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
   const isTr = lang === "tr";
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return commands;
-    const tokens = q.split(/\s+/).filter(Boolean);
-    return commands.filter((cmd) => {
-      const hay =
-        `${cmd.group} ${cmd.label} ${cmd.subtitle ?? ""} ${cmd.keywords ?? ""}`.toLowerCase();
-      return tokens.every((tok) => hay.includes(tok));
-    });
-  }, [commands, query]);
+  const filtered = useMemo(
+    () => filterPaletteCommands(commands, query),
+    [commands, query]
+  );
 
   const clampedIndex =
     filtered.length === 0 ? 0 : Math.min(selectedIndex, filtered.length - 1);

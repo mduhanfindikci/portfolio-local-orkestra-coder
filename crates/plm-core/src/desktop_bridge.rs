@@ -2,9 +2,16 @@ use crate::checkpoint::{safe_join_canonical, validate_workspace_root};
 use crate::discovery::enriched_path;
 use crate::types::{GitStatusSummary, ProjectEnvironment};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+
+const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_GIT_OUTPUT_BYTES: u64 = 256 * 1024;
+const GIT_STATUS_TIMEOUT_SECS: u64 = 2;
 
 fn is_safe_unity_version(ver: &str) -> bool {
     !ver.is_empty()
@@ -228,46 +235,204 @@ pub fn desktop_dir() -> Option<String> {
     }
 }
 
-/// Runs a read-only, shell-free `git status --porcelain=v1 --branch` inside the authorized workspace.
-pub fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, String> {
-    let root = validate_workspace_root(workspace)?;
-    let output = match Command::new("git")
-        .args(["status", "--porcelain=v1", "--branch"])
-        .current_dir(&root)
-        .env("PATH", enriched_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Ok(GitStatusSummary::default()),
-    };
+fn read_git_head_branch(gitdir: &Path) -> Option<String> {
+    let head_path = gitdir.join("HEAD");
+    let meta = fs::symlink_metadata(&head_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let raw = fs::read_to_string(&head_path).ok()?;
+    let trimmed = raw.trim();
+    if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+        let r = ref_path.trim();
+        let name = r.strip_prefix("refs/heads/").unwrap_or(r).trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    } else if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(trimmed[..7].to_string());
+    }
+    None
+}
 
-    if !output.status.success() {
-        return Ok(GitStatusSummary::default());
+fn git_config_is_safe(gitdir: &Path) -> bool {
+    let cfg_path = gitdir.join("config");
+    let Ok(meta) = fs::symlink_metadata(&cfg_path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() as usize > MAX_GIT_CONFIG_BYTES
+    {
+        return false;
+    }
+    let Ok(file) = File::open(&cfg_path) else {
+        return false;
+    };
+    let mut buf = String::new();
+    if file
+        .take((MAX_GIT_CONFIG_BYTES + 1) as u64)
+        .read_to_string(&mut buf)
+        .is_err()
+        || buf.len() > MAX_GIT_CONFIG_BYTES
+    {
+        return false;
     }
 
-    let text = String::from_utf8_lossy(&output.stdout);
+    for line in buf.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("[include") {
+            return false;
+        }
+        if let Some((key_raw, _)) = lower.split_once('=') {
+            let key = key_raw.trim();
+            if matches!(
+                key,
+                "fsmonitor"
+                    | "clean"
+                    | "smudge"
+                    | "process"
+                    | "textconv"
+                    | "external"
+                    | "sshcommand"
+                    | "hookspath"
+                    | "editor"
+                    | "pager"
+                    | "askpass"
+                    | "helper"
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Runs a hardened, non-blocking, read-only `git status --porcelain=v1 --branch` inside the
+/// authorized workspace (2s timeout, bounded stdout, no upward repo discovery, and refuses to
+/// invoke `git` if `.git/config` contains executable keys such as `core.fsmonitor` or filters).
+pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, String> {
+    let root = validate_workspace_root(workspace)?;
+    let dot_git = root.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        // Not a git root — never walk upward into parent repositories.
+        return Ok(GitStatusSummary::default());
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(GitStatusSummary::default());
+    }
+    if !meta.is_dir() {
+        // Worktree/submodule `.git` file: avoid executing external gitdir config automatically.
+        return Ok(GitStatusSummary {
+            is_repo: true,
+            branch: None,
+            dirty_count: 0,
+        });
+    }
+
+    let head_fallback = || GitStatusSummary {
+        is_repo: true,
+        branch: read_git_head_branch(&dot_git),
+        dirty_count: 0,
+    };
+
+    if !git_config_is_safe(&dot_git) {
+        return Ok(head_fallback());
+    }
+
+    let ceiling = root.parent().unwrap_or(&root).to_string_lossy().to_string();
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.allow=never",
+        "status",
+        "--porcelain=v1",
+        "--branch",
+    ])
+    .current_dir(&root)
+    .env("PATH", enriched_path())
+    .env("GIT_CEILING_DIRECTORIES", ceiling)
+    .env("GIT_OPTIONAL_LOCKS", "0")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_ASKPASS", "")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_ATTR_NOSYSTEM", "1")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(head_fallback());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(head_fallback());
+    };
+
+    let read_fut = async {
+        let mut limited = stdout.take(MAX_GIT_OUTPUT_BYTES);
+        let mut bytes = Vec::new();
+        let _ = limited.read_to_end(&mut bytes).await;
+        let status = child.wait().await;
+        (status, bytes)
+    };
+
+    let (status, bytes) =
+        match tokio::time::timeout(Duration::from_secs(GIT_STATUS_TIMEOUT_SECS), read_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(head_fallback());
+            }
+        };
+
+    if !matches!(status, Ok(s) if s.success()) {
+        return Ok(head_fallback());
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
     let mut lines = text.lines();
     let mut branch: Option<String> = None;
 
     if let Some(header) = lines.next() {
         if let Some(rest) = header.strip_prefix("## ") {
-            let clean = rest
-                .strip_prefix("No commits yet on ")
-                .or_else(|| rest.strip_prefix("Initial commit on "))
-                .unwrap_or(rest);
-            let name = clean
-                .split("...")
-                .next()
-                .unwrap_or(clean)
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !name.is_empty() {
-                branch = Some(name.to_string());
+            if rest.starts_with("HEAD (no branch)") {
+                branch = read_git_head_branch(&dot_git).or_else(|| Some("HEAD".to_string()));
+            } else {
+                let clean = rest
+                    .strip_prefix("No commits yet on ")
+                    .or_else(|| rest.strip_prefix("Initial commit on "))
+                    .unwrap_or(rest);
+                let name = clean
+                    .split("...")
+                    .next()
+                    .unwrap_or(clean)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !name.is_empty() {
+                    branch = Some(name.to_string());
+                }
             }
         }
     }
@@ -275,7 +440,7 @@ pub fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, String> {
     let dirty_count = lines.filter(|l| !l.trim().is_empty()).count();
     Ok(GitStatusSummary {
         is_repo: true,
-        branch,
+        branch: branch.or_else(|| read_git_head_branch(&dot_git)),
         dirty_count,
     })
 }

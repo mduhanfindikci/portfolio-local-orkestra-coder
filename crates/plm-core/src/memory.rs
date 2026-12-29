@@ -1,10 +1,23 @@
 use crate::checkpoint::{app_data_dir, atomic_write_bytes, validate_workspace_root};
 use chrono::Utc;
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_SESSIONS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECENT_WORKSPACES: usize = 10;
+const MAX_RECENT_BYTES: usize = 64 * 1024;
+
+static RECENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lock_recents() -> std::sync::MutexGuard<'static, ()> {
+    RECENT_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn load_sessions_json() -> String {
     let Ok(dir) = app_data_dir() else {
@@ -51,17 +64,46 @@ pub fn load_recent_workspaces() -> Vec<String> {
     load_recent_workspaces_in(&dir)
 }
 
-pub fn load_recent_workspaces_in(data_dir: &Path) -> Vec<String> {
-    let file = data_dir.join("recent_workspaces.json");
-    let Ok(raw) = fs::read_to_string(file) else {
+fn load_recent_workspaces_unlocked(data_dir: &Path) -> Vec<String> {
+    let file_path = data_dir.join("recent_workspaces.json");
+    let Ok(meta) = fs::symlink_metadata(&file_path) else {
         return vec![];
     };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_RECENT_BYTES {
+        return vec![];
+    }
+    let Ok(file) = File::open(&file_path) else {
+        return vec![];
+    };
+    let mut raw = String::new();
+    if file
+        .take((MAX_RECENT_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
+        .is_err()
+        || raw.len() > MAX_RECENT_BYTES
+    {
+        return vec![];
+    }
     let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-    parsed
-        .into_iter()
-        .filter(|p| validate_workspace_root(p).is_ok())
-        .take(MAX_RECENT_WORKSPACES)
-        .collect()
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for entry in parsed {
+        if let Ok(canon) = validate_workspace_root(&entry) {
+            let s = canon.to_string_lossy().to_string();
+            if seen.insert(s.clone()) {
+                deduped.push(s);
+                if deduped.len() >= MAX_RECENT_WORKSPACES {
+                    break;
+                }
+            }
+        }
+    }
+    deduped
+}
+
+pub fn load_recent_workspaces_in(data_dir: &Path) -> Vec<String> {
+    let _guard = lock_recents();
+    load_recent_workspaces_unlocked(data_dir)
 }
 
 pub fn record_recent_workspace(workspace: &str) -> Result<Vec<String>, String> {
@@ -70,10 +112,11 @@ pub fn record_recent_workspace(workspace: &str) -> Result<Vec<String>, String> {
 }
 
 pub fn record_recent_workspace_in(data_dir: &Path, workspace: &str) -> Result<Vec<String>, String> {
+    let _guard = lock_recents();
     let canon = validate_workspace_root(workspace)?
         .to_string_lossy()
         .to_string();
-    let mut list = load_recent_workspaces_in(data_dir);
+    let mut list = load_recent_workspaces_unlocked(data_dir);
     list.retain(|p| p != &canon);
     list.insert(0, canon);
     list.truncate(MAX_RECENT_WORKSPACES);

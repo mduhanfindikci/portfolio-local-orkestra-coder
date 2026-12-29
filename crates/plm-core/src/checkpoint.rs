@@ -20,7 +20,16 @@ const IGNORED_DIRS: &[&str] = &[
     "desktop-build",
     "build",
     ".DS_Store",
+    "Library",
+    "Temp",
+    "Obj",
+    "Logs",
+    "UserSettings",
+    "__pycache__",
+    ".venv",
+    "DerivedData",
 ];
+const MAX_WALK_DIRS: usize = 2_000;
 
 const MAX_CHECKPOINTS: usize = 30;
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -344,16 +353,20 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
 
 pub fn list_workspace_files(
     root: &str,
-    max_entries: usize,
+    max_files: usize,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
     let canonical_root = validate_workspace_root(root)?;
     let mut out = Vec::new();
+    let mut files_found = 0usize;
+    let mut dirs_visited = 0usize;
     walk_dir(
         &canonical_root,
         &canonical_root,
         0,
         6,
-        max_entries,
+        max_files,
+        &mut files_found,
+        &mut dirs_visited,
         &mut out,
     );
     out.sort_by(|a, b| {
@@ -365,23 +378,29 @@ pub fn list_workspace_files(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir(
     root: &Path,
     current: &Path,
     depth: usize,
     max_depth: usize,
-    max_entries: usize,
+    max_files: usize,
+    files_found: &mut usize,
+    dirs_visited: &mut usize,
     out: &mut Vec<WorkspaceFileEntry>,
 ) {
-    if depth > max_depth || out.len() >= max_entries {
+    if depth > max_depth || *files_found >= max_files || *dirs_visited >= MAX_WALK_DIRS {
         return;
     }
     let Ok(entries) = fs::read_dir(current) else {
         return;
     };
 
-    for entry in entries.flatten() {
-        if out.len() >= max_entries {
+    let mut sorted: Vec<_> = entries.flatten().collect();
+    sorted.sort_by_key(|e| e.file_name());
+
+    for entry in sorted {
+        if *files_found >= max_files || *dirs_visited >= MAX_WALK_DIRS {
             break;
         }
         let path = entry.path();
@@ -403,13 +422,30 @@ fn walk_dir(
             .to_string();
 
         let is_dir = meta.is_dir();
-        out.push(WorkspaceFileEntry {
-            rel_path: rel,
-            is_dir,
-            size_bytes: if is_dir { 0 } else { meta.len() },
-        });
         if is_dir {
-            walk_dir(root, &path, depth + 1, max_depth, max_entries, out);
+            *dirs_visited += 1;
+            out.push(WorkspaceFileEntry {
+                rel_path: rel,
+                is_dir: true,
+                size_bytes: 0,
+            });
+            walk_dir(
+                root,
+                &path,
+                depth + 1,
+                max_depth,
+                max_files,
+                files_found,
+                dirs_visited,
+                out,
+            );
+        } else {
+            *files_found += 1;
+            out.push(WorkspaceFileEntry {
+                rel_path: rel,
+                is_dir: false,
+                size_bytes: meta.len(),
+            });
         }
     }
 }

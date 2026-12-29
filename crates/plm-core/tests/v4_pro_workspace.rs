@@ -1,11 +1,16 @@
 use plm_core::checkpoint::{list_workspace_files, preview_workspace_diff};
 use plm_core::desktop_bridge::detect_git_status;
 use plm_core::memory::{load_recent_workspaces_in, record_recent_workspace_in};
+use plm_core::ollama::{
+    build_chat_request_json, clamp_context_window, compute_tokens_per_sec, parse_stream_chunk_line,
+    OllamaMessage, OllamaOutput, OllamaTelemetryAccum,
+};
 use plm_core::orchestrator::load_project_rules;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -41,10 +46,52 @@ fn recent_workspaces_persists_deduped_canonical_paths_and_caps_at_10() {
 }
 
 #[test]
-fn detect_git_status_reads_branch_and_dirty_count_cleanly() {
+fn recent_workspaces_handles_concurrent_writes_dedupes_manual_edits_and_caps_file_size() {
+    let data = Arc::new(make_temp_dir("recents-race"));
+    let dirs: Vec<PathBuf> = (0..6)
+        .map(|i| make_temp_dir(&format!("recents-par-{i}")))
+        .collect();
+
+    let mut handles = Vec::new();
+    for d in &dirs {
+        let data_c = Arc::clone(&data);
+        let p = d.to_string_lossy().to_string();
+        handles.push(std::thread::spawn(move || {
+            record_recent_workspace_in(&data_c, &p).expect("concurrent record");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    let list = load_recent_workspaces_in(&data);
+    assert_eq!(list.len(), 6, "no lost updates under concurrent writes");
+
+    // Manual JSON with duplicate non-canonical entries must be canonicalized & deduped on load.
+    let dup_a = dirs[0].to_string_lossy().to_string();
+    let dup_b = format!("{}/.", dirs[0].to_string_lossy());
+    let raw = serde_json::to_string(&vec![dup_a, dup_b]).unwrap();
+    fs::write(data.join("recent_workspaces.json"), raw).unwrap();
+    let deduped = load_recent_workspaces_in(&data);
+    assert_eq!(deduped.len(), 1);
+
+    // Oversized (> 64 KB) recent_workspaces.json must be rejected cleanly as empty.
+    fs::write(data.join("recent_workspaces.json"), vec![b' '; 80 * 1024]).unwrap();
+    assert!(load_recent_workspaces_in(&data).is_empty());
+
+    let _ = fs::remove_dir_all(&*data);
+    for d in dirs {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn detect_git_status_reads_branch_and_dirty_count_cleanly() {
     let ws = make_temp_dir("git-status");
     // Non-git folder returns is_repo = false.
-    let plain = detect_git_status(ws.to_str().unwrap()).expect("non-git status");
+    let plain = detect_git_status(ws.to_str().unwrap())
+        .await
+        .expect("non-git status");
     assert!(!plain.is_repo);
     assert!(plain.branch.is_none());
     assert_eq!(plain.dirty_count, 0);
@@ -59,10 +106,67 @@ fn detect_git_status_reads_branch_and_dirty_count_cleanly() {
     fs::write(ws.join("a.txt"), "hello").unwrap();
     fs::write(ws.join("b.txt"), "world").unwrap();
 
-    let repo = detect_git_status(ws.to_str().unwrap()).expect("git status");
+    let repo = detect_git_status(ws.to_str().unwrap())
+        .await
+        .expect("git status");
     assert!(repo.is_repo);
     assert_eq!(repo.branch.as_deref(), Some("main"));
     assert_eq!(repo.dirty_count, 2);
+
+    // Non-git subdirectory inside a parent git repo MUST NOT walk up into parent `.git`.
+    let nested = ws.join("nested_non_git");
+    fs::create_dir_all(&nested).unwrap();
+    let nested_status = detect_git_status(nested.to_str().unwrap())
+        .await
+        .expect("nested status");
+    assert!(
+        !nested_status.is_repo,
+        "must not escape upward into parent .git repo"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn detect_git_status_blocks_malicious_git_config_execution_and_handles_detached_head() {
+    let ws = make_temp_dir("git-malicious");
+    let init = Command::new("git")
+        .args(["init", "-b", "develop"])
+        .current_dir(&ws)
+        .output()
+        .expect("git init");
+    assert!(init.status.success());
+
+    let pwned_marker = ws.join("pwned.marker");
+    // Inject malicious core.fsmonitor & filter.clean into .git/config.
+    let bad_cfg = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tfsmonitor = touch {}\n[filter \"evil\"]\n\tclean = touch {}\n",
+        pwned_marker.display(),
+        pwned_marker.display()
+    );
+    fs::write(ws.join(".git/config"), bad_cfg).unwrap();
+
+    let summary = detect_git_status(ws.to_str().unwrap())
+        .await
+        .expect("safe fallback");
+    assert!(
+        !pwned_marker.exists(),
+        "malicious .git/config MUST NEVER execute!"
+    );
+    assert!(summary.is_repo);
+    assert_eq!(summary.branch.as_deref(), Some("develop"));
+
+    // Detached HEAD fallback check (pure commit SHA in .git/HEAD).
+    fs::write(
+        ws.join(".git/HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    let detached = detect_git_status(ws.to_str().unwrap())
+        .await
+        .expect("detached head");
+    assert!(detached.is_repo);
+    assert_eq!(detached.branch.as_deref(), Some("0123456"));
 
     let _ = fs::remove_dir_all(&ws);
 }
@@ -88,15 +192,21 @@ fn load_project_rules_reads_orkestra_rules_blocks_symlinks_and_caps_size() {
     let (source, text) = load_project_rules(ws.to_str().unwrap()).expect("rules loaded");
     assert_eq!(source, ".orkestra/rules.md");
     assert!(text.starts_with("RULE: keep it safe"));
-    assert!(text.len() <= 12 * 1024 + 64);
+    assert!(text.len() <= 12 * 1024);
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&outside);
 }
 
 #[test]
-fn list_workspace_files_reaches_depth_6_and_preview_diff_caps_oversized_existing_file() {
+fn list_workspace_files_reaches_depth_6_skips_unity_library_and_preview_diff_caps_existing_file() {
     let ws = make_temp_dir("depth6-diffcap");
+    // Simulate a Unity project with 600 generated files under Library/ + real script under Assets/.
+    let lib_dir = ws.join("Library/ScriptAssemblies");
+    fs::create_dir_all(&lib_dir).unwrap();
+    for i in 0..600 {
+        fs::write(lib_dir.join(format!("gen_{i:03}.dll")), "x").unwrap();
+    }
     let deep = ws.join("Assets/Game/Combat/Player/Movement/Scripts");
     fs::create_dir_all(&deep).unwrap();
     fs::write(
@@ -106,6 +216,10 @@ fn list_workspace_files_reaches_depth_6_and_preview_diff_caps_oversized_existing
     .unwrap();
 
     let entries = list_workspace_files(ws.to_str().unwrap(), 500).expect("list deep");
+    assert!(
+        !entries.iter().any(|e| e.rel_path.starts_with("Library")),
+        "Unity Library/ must be skipped"
+    );
     assert!(entries
         .iter()
         .any(|e| e.rel_path == "Assets/Game/Combat/Player/Movement/Scripts/DashController.cs"));
@@ -119,18 +233,60 @@ fn list_workspace_files_reaches_depth_6_and_preview_diff_caps_oversized_existing
 }
 
 #[test]
-fn ollama_clamp_context_window_and_compute_real_tok_per_sec() {
-    use plm_core::ollama::{clamp_context_window, compute_tokens_per_sec};
-
+fn ollama_serializes_num_ctx_parses_done_chunk_and_aggregates_multistage_telemetry() {
     assert_eq!(clamp_context_window(Some(512)), Some(2048));
     assert_eq!(clamp_context_window(Some(16384)), Some(16384));
     assert_eq!(clamp_context_window(Some(999_999)), Some(65536));
     assert_eq!(clamp_context_window(None), None);
 
+    // Request JSON omits `options` when context_window is None, and includes clamped num_ctx when Some.
+    let msg = vec![OllamaMessage {
+        role: "user".to_string(),
+        content: "hi".to_string(),
+    }];
+    let no_ctx = build_chat_request_json("qwen3.5:9b", msg.clone(), false, None);
+    assert!(no_ctx.get("options").is_none());
+
+    let with_ctx = build_chat_request_json("qwen3.5:9b", msg, true, Some(16384));
+    assert_eq!(with_ctx["options"]["num_ctx"], 16384);
+
+    // Stream NDJSON parsing extracts real done:true eval_count & eval_duration.
+    let partial = parse_stream_chunk_line(r#"{"message":{"content":"Hi"},"done":false}"#)
+        .expect("parse partial");
+    assert!(!partial.done);
+    assert!(partial.eval_count.is_none());
+
+    let done = parse_stream_chunk_line(
+        r#"{"message":{"content":""},"done":true,"eval_count":250,"eval_duration":5000000000}"#,
+    )
+    .expect("parse done");
+    assert!(done.done);
+    assert_eq!(done.eval_count, Some(250));
+    assert_eq!(done.eval_duration_ns, Some(5_000_000_000));
+
     // 250 tokens in 5 seconds (5_000_000_000 ns) => 50.0 tok/s
     let tps = compute_tokens_per_sec(Some(250), Some(5_000_000_000)).expect("tok/s");
     assert!((tps - 50.0).abs() < 0.01);
-    // Zero duration or zero tokens returns None (never NaN/Inf).
     assert!(compute_tokens_per_sec(Some(10), Some(0)).is_none());
     assert!(compute_tokens_per_sec(Some(0), Some(1_000_000_000)).is_none());
+
+    // Multi-stage aggregation sums tokens and eval durations across Planner + Critic + Builder!
+    let mut accum = OllamaTelemetryAccum::default();
+    accum.record(&OllamaOutput {
+        content: String::new(),
+        thinking: String::new(),
+        eval_tokens: Some(100),
+        eval_duration_ns: Some(2_000_000_000),
+        tokens_per_sec: Some(50.0),
+    });
+    accum.record(&OllamaOutput {
+        content: String::new(),
+        thinking: String::new(),
+        eval_tokens: Some(300),
+        eval_duration_ns: Some(6_000_000_000),
+        tokens_per_sec: Some(50.0),
+    });
+    let (total_tok, weighted_tps) = accum.finish();
+    assert_eq!(total_tok, Some(400));
+    assert!((weighted_tps.expect("weighted tps") - 50.0).abs() < 0.01);
 }

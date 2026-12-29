@@ -220,3 +220,85 @@ test("App wires Cmd+K palette, Cmd+O workspace switcher, Git badge, Rules pill, 
   assert.match(appSrc, /e\.key\.toLowerCase\(\)\s*===\s*"k"/);
   assert.match(appSrc, /e\.key\.toLowerCase\(\)\s*===\s*"o"/);
 });
+
+test("Review fix invariants: async cmd_get_git_status, zero silent recents[0] auto-auth, race guard, and empty-workspace guards", () => {
+  const rustSrc = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "src", "lib.rs"),
+    "utf8"
+  );
+  assert.match(rustSrc, /async fn cmd_get_git_status/);
+
+  const appSrc = readFileSync(path.join(uiRoot, "src", "App.tsx"), "utf8");
+  // Never silently re-authorize recents[0] on boot or Rescan!
+  assert.doesNotMatch(appSrc, /setWorkspace\(recents\[0\]\)/);
+  // Must guard async workspace switching with a monotonic sequence ref and refresh diff key.
+  assert.match(appSrc, /switchSeqRef/);
+  assert.match(appSrc, /diffRefreshKey/);
+
+  const drawerSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  // Preview iframe must render edited HTML, Apply All & Build Check must guard !workspacePath.
+  assert.match(drawerSrc, /resolvePreviewHtml/);
+  assert.match(drawerSrc, /diffRefreshKey/);
+  assert.match(drawerSrc, /workspacePath\s*\?\s*void onApplyBatch|!workspacePath/);
+});
+
+test("v4Helpers behavioral tests: chat code-apply links real artifact id, preserves edits in batch, updates HTML preview, and filters palette commands", async () => {
+  const helpers = await import("../src/lib/v4Helpers.ts");
+  const artifacts = [
+    {
+      id: "art-1",
+      title: "index.html",
+      language: "html",
+      filePath: "index.html",
+      content: "<h1>Old</h1>",
+      previewHtml: "<h1>Old</h1>",
+    },
+    {
+      id: "art-2",
+      title: "app.ts",
+      language: "ts",
+      filePath: "src/app.ts",
+      content: "export const x = 1;",
+      previewHtml: null,
+    },
+  ];
+
+  // Clicking Apply on a chat code block must resolve back to the existing artifact id (never orphan edits!).
+  const matched = helpers.resolveArtifactForCodeApply(
+    artifacts,
+    "<h1>Old</h1>",
+    "html",
+    "index.html",
+    () => "synthetic-id"
+  );
+  assert.equal(matched.id, "art-1");
+
+  // Batch items must apply user-edited drafts under matched artifact id.
+  const edits = { "art-1": "<h1>Edited By User</h1>" };
+  const batch = helpers.buildBatchApplyItems(artifacts, edits);
+  assert.deepEqual(batch, [
+    { relPath: "index.html", content: "<h1>Edited By User</h1>" },
+    { relPath: "src/app.ts", content: "export const x = 1;" },
+  ]);
+
+  // HTML preview must render edited content rather than stale original previewHtml.
+  assert.equal(
+    helpers.resolvePreviewHtml(artifacts[0], edits["art-1"], true),
+    "<h1>Edited By User</h1>"
+  );
+  assert.equal(
+    helpers.resolvePreviewHtml(artifacts[1], "export const x = 2;", true),
+    null
+  );
+
+  // Command palette filtering must match multi-token queries across label/group/keywords.
+  const cmds = [
+    { id: "1", group: "Desktop App", label: "Open Workspace in Unity", keywords: "unity" },
+    { id: "2", group: "Workspace", label: "Choose Folder from Desktop", keywords: "finder" },
+  ];
+  assert.equal(helpers.filterPaletteCommands(cmds, "desktop unity").length, 1);
+  assert.equal(helpers.filterPaletteCommands(cmds, "desktop unity")[0].id, "1");
+});

@@ -47,6 +47,7 @@ import {
   getProfessionById,
   type ProfessionOption,
 } from "./lib/professions";
+import { resolveArtifactForCodeApply } from "./lib/v4Helpers";
 import {
   LANE_COLORS,
   type BatchApplyItem,
@@ -153,8 +154,10 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
   const [verifying, setVerifying] = useState<boolean>(false);
+  const [diffRefreshKey, setDiffRefreshKey] = useState<number>(0);
   const sessionsLoadedRef = useRef<boolean>(false);
   const lastAuthWorkspaceRef = useRef<string>("");
+  const switchSeqRef = useRef<number>(0);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -178,29 +181,49 @@ export function App() {
     document.documentElement.lang = next;
   };
 
-  // Load saved sessions + discover local Mac AI on boot (Workspace Trust: zero silent auto-authorization!)
-  const refreshWorkspaceContext = useCallback(async (authorizedWs: string) => {
-    const [files, env, git, rules, recents] = await Promise.all([
-      listWorkspaceFiles(authorizedWs).catch(() => []),
-      detectProjectEnv(authorizedWs).catch(() => null),
-      getGitStatus(authorizedWs).catch(() => null),
-      checkProjectRules(authorizedWs).catch(() => null),
-      listRecentWorkspaces().catch(() => []),
-    ]);
-    setWorkspaceFiles(files);
-    setProjectEnv(env);
-    setGitStatus(git);
-    setProjectRulesFile(rules);
-    setRecentWorkspaces(recents);
-  }, []);
+  // Load saved sessions + discover local Mac AI on boot (strict Workspace Trust: ZERO silent auto-authorization!)
+  const refreshWorkspaceContext = useCallback(
+    async (authorizedWs: string, seq: number) => {
+      const [files, env, git, rules, recents] = await Promise.all([
+        listWorkspaceFiles(authorizedWs).catch(() => []),
+        detectProjectEnv(authorizedWs).catch(() => null),
+        getGitStatus(authorizedWs).catch(() => null),
+        checkProjectRules(authorizedWs).catch(() => null),
+        listRecentWorkspaces().catch(() => []),
+      ]);
+      if (seq !== switchSeqRef.current) return;
+      setWorkspaceFiles(files);
+      setProjectEnv(env);
+      setGitStatus(git);
+      setProjectRulesFile(rules);
+      setRecentWorkspaces(recents);
+    },
+    []
+  );
 
   const refreshSystem = useCallback(
     async (ws?: string) => {
+      const seq = ++switchSeqRef.current;
       setScanning(true);
       try {
         let resolvedWs: string | null = null;
         if (ws && ws.trim()) {
           resolvedWs = await setWorkspace(ws);
+          if (seq !== switchSeqRef.current) return;
+          const isSwitch = resolvedWs !== lastAuthWorkspaceRef.current;
+          if (isSwitch) {
+            // Security & state hygiene: clear opt-ins, attachments, artifacts & verify logs IMMEDIATELY on switch!
+            setAutoBuildCheckConfirmed(false);
+            setAttachedFiles([]);
+            setAttachSearch("");
+            setSelectedArtifact(null);
+            setVerifyOutput(null);
+            setWorkspaceFiles([]);
+            setProjectEnv(null);
+            setGitStatus(null);
+            setProjectRulesFile(null);
+          }
+          lastAuthWorkspaceRef.current = resolvedWs;
           setWorkspacePath(resolvedWs);
         } else if (lastAuthWorkspaceRef.current) {
           resolvedWs = lastAuthWorkspaceRef.current;
@@ -213,42 +236,24 @@ export function App() {
           listMcpServers().catch(() => []),
           listMcpStatuses().catch(() => []),
         ]);
+        if (seq !== switchSeqRef.current) return;
         setSystem(snap);
         setRecentWorkspaces(recents);
         setCheckpoints(cps);
         setMcpServers(srvs);
         setMcpStatuses(sts);
 
-        // If no workspace is active yet, restore only the most recent explicitly user-trusted workspace.
-        // Never silently auto-authorize ~/Projeler or $HOME on fresh boot.
-        if (!resolvedWs && recents.length > 0) {
-          try {
-            resolvedWs = await setWorkspace(recents[0]);
-            setWorkspacePath(resolvedWs);
-          } catch {
-            resolvedWs = null;
-          }
-        }
-
-        if (
-          resolvedWs &&
-          lastAuthWorkspaceRef.current &&
-          resolvedWs !== lastAuthWorkspaceRef.current
-        ) {
-          // Security: switching workspaces MUST clear build-script auto-opt-in & file attachments!
-          setAutoBuildCheckConfirmed(false);
-          setAttachedFiles([]);
-          setAttachSearch("");
-        }
         if (resolvedWs) {
-          lastAuthWorkspaceRef.current = resolvedWs;
-          await refreshWorkspaceContext(resolvedWs);
+          await refreshWorkspaceContext(resolvedWs, seq);
         }
       } catch (err) {
+        if (seq !== switchSeqRef.current) return;
         setToast(String(err));
         setTimeout(() => setToast(null), 3500);
       } finally {
-        setScanning(false);
+        if (seq === switchSeqRef.current) {
+          setScanning(false);
+        }
       }
     },
     [refreshWorkspaceContext]
@@ -302,6 +307,7 @@ export function App() {
           cur && cur.callId === ev.call_id ? null : cur
         );
       } else if (ev.type === "batch_applied") {
+        setDiffRefreshKey((k) => k + 1);
         listCheckpoints()
           .then((cps) => setCheckpoints(cps))
           .catch(() => {});
@@ -653,15 +659,18 @@ export function App() {
     const desktop = await getDesktopDir().catch(() => null);
     const picked = await pickWorkspaceFolder(desktop);
     if (picked) {
-      setAttachedFiles([]);
-      setAttachSearch("");
       await refreshSystem(picked);
     }
   }, [refreshSystem]);
 
   const handleApplyBatch = async (items: BatchApplyItem[], label: string) => {
+    if (!workspacePath) {
+      await handlePickFolder();
+      return;
+    }
     try {
       const [batchId, recs] = await applyBatchFiles(workspacePath, items, label);
+      setDiffRefreshKey((k) => k + 1);
       const [freshCps, files, git] = await Promise.all([
         listCheckpoints().catch(() => recs),
         listWorkspaceFiles(workspacePath).catch(() => []),
@@ -682,6 +691,7 @@ export function App() {
     async (batchId: string) => {
       try {
         const restored = await undoBatch(batchId);
+        setDiffRefreshKey((k) => k + 1);
         const [freshCps, files, git] = await Promise.all([
           listCheckpoints().catch(() => []),
           workspacePath
@@ -756,8 +766,13 @@ export function App() {
     content: string,
     label: string
   ) => {
+    if (!workspacePath) {
+      await handlePickFolder();
+      return;
+    }
     try {
       const cp = await applyVibecodeFile(workspacePath, relPath, content, label);
+      setDiffRefreshKey((k) => k + 1);
       const [freshCps, files, git] = await Promise.all([
         listCheckpoints().catch(() => [cp]),
         listWorkspaceFiles(workspacePath).catch(() => []),
@@ -793,6 +808,7 @@ export function App() {
   const handleUndo = async (cpId: string) => {
     try {
       const restored = await undoCheckpoint(cpId);
+      setDiffRefreshKey((k) => k + 1);
       setCheckpoints((prev) => prev.filter((c) => c.id !== cpId));
       if (workspacePath) {
         const [files, git] = await Promise.all([
@@ -837,8 +853,13 @@ export function App() {
   }, [system]);
 
   const latestBatchId = useMemo(
-    () => checkpoints.find((c) => Boolean(c.batchId))?.batchId ?? null,
-    [checkpoints]
+    () =>
+      workspacePath
+        ? (checkpoints.find(
+            (c) => Boolean(c.batchId) && c.workspacePath === workspacePath
+          )?.batchId ?? null)
+        : null,
+    [checkpoints, workspacePath]
   );
 
   const filteredAttachableFiles = useMemo(() => {
@@ -1500,6 +1521,35 @@ export function App() {
                 </div>
               ) : (
                 <div className="space-y-7 pb-6">
+                  {!workspacePath && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-lane-plan/40 bg-surface px-3.5 py-2.5 text-[12px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-lane-plan">
+                          {lang === "tr"
+                            ? "Henüz klasör yetkilendirilmedi"
+                            : "No workspace authorized yet"}
+                        </span>
+                        {recentWorkspaces.slice(0, 3).map((ws) => (
+                          <button
+                            key={ws}
+                            type="button"
+                            onClick={() => void refreshSystem(ws)}
+                            title={ws}
+                            className="rounded-md border border-subtle bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink-secondary hover:border-lane-build/70 hover:text-ink-primary"
+                          >
+                            {workspaceBasename(ws)}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handlePickFolder()}
+                        className="rounded-lg bg-lane-build px-2.5 py-1 text-[11.5px] font-semibold text-canvas hover:opacity-90"
+                      >
+                        {lang === "tr" ? "Klasör Seç (⌘O)" : "Choose Folder (⌘O)"}
+                      </button>
+                    </div>
+                  )}
                   {activeSession.messages.map((msg) => {
                     if (msg.role === "user") {
                       return (
@@ -1603,6 +1653,7 @@ export function App() {
                               type="button"
                               onClick={() => {
                                 setInspectedMsgId(msg.id);
+                                setSelectedArtifact(null);
                                 setDrawerTab("brain");
                                 setDrawerOpen(true);
                               }}
@@ -1620,22 +1671,20 @@ export function App() {
                               lang={lang}
                               content={msg.content}
                               onPreviewArtifact={(art) => {
+                                setInspectedMsgId(msg.id);
                                 setSelectedArtifact(art);
                                 setDrawerTab("vibecoder");
                                 setDrawerOpen(true);
                               }}
                               onApplyCode={(code, codeLang, suggestedPath) => {
-                                const art: VibecoderArtifact = {
-                                  id: uid("art"),
-                                  title:
-                                    suggestedPath ?? `vibecode.${codeLang}`,
-                                  language: codeLang,
-                                  filePath:
-                                    suggestedPath ?? `vibecode.${codeLang}`,
-                                  content: code,
-                                  previewHtml:
-                                    codeLang === "html" ? code : null,
-                                };
+                                const art = resolveArtifactForCodeApply(
+                                  msg.artifacts ?? [],
+                                  code,
+                                  codeLang,
+                                  suggestedPath,
+                                  () => uid("art")
+                                );
+                                setInspectedMsgId(msg.id);
                                 setSelectedArtifact(art);
                                 setDrawerTab("vibecoder");
                                 setDrawerOpen(true);
@@ -1884,8 +1933,9 @@ export function App() {
           onApplyWorkspacePath={(p) => refreshSystem(p)}
           onPickWorkspaceFolder={handlePickFolder}
           workspaceFiles={workspaceFiles}
-          onRefreshFiles={() => refreshSystem(workspacePath)}
+          onRefreshFiles={() => refreshSystem(workspacePath || undefined)}
           batchArtifacts={inspectedMessage?.artifacts ?? []}
+          diffRefreshKey={diffRefreshKey}
           checkpoints={checkpoints}
           onApplyArtifact={handleApplyFile}
           onApplyBatch={handleApplyBatch}

@@ -5,7 +5,7 @@ use crate::cli_runner::{run_command_streaming, run_local_cli, CancelSignal};
 use crate::desktop_bridge::detect_project_environment;
 use crate::discovery::{discover_system_cached, enriched_path};
 use crate::mcp_client::{is_tool_auto_approved, load_mcp_servers, McpManager};
-use crate::ollama::{stream_chat_with_options, OllamaMessage};
+use crate::ollama::{stream_chat_with_options, OllamaMessage, OllamaTelemetryAccum};
 use crate::types::{
     BatchApplyItem, BrainStepStatus, ChatHistoryItem, EngineEvent, ExecutionMode, Lane,
     McpToolInfo, ProjectVerificationResult, RunRequest, RunStrategy, StageModelConfig,
@@ -959,8 +959,8 @@ where
                 run_id: req.run_id.clone(),
                 elapsed_ms: run_start.elapsed().as_millis() as u64,
                 cancelled: true,
-                eval_tokens: out.eval_tokens,
-                tokens_per_sec: out.tokens_per_sec,
+                eval_tokens: None,
+                tokens_per_sec: None,
             });
             return Ok(out.content);
         }
@@ -1019,6 +1019,7 @@ where
         .collect();
     let mcp_tools_prompt = format_mcp_tools_for_prompt(&mcp_prompt_pairs);
     let mut mcp_calls_used = 0usize;
+    let mut telemetry = OllamaTelemetryAccum::default();
 
     // STEP 1: BACKGROUND PLANNER (supports up to 2 MCP lookup calls within run cap)
     let t_plan = Instant::now();
@@ -1085,6 +1086,7 @@ where
             |_| {},
         )
         .await?;
+        telemetry.record(&plan_out);
         if cancel.is_cancelled() {
             emit(EngineEvent::RunFinished {
                 run_id: req.run_id.clone(),
@@ -1144,6 +1146,7 @@ where
             |_| {},
         )
         .await?;
+        telemetry.record(&synth);
         plan_content = synth.content;
     }
 
@@ -1236,6 +1239,7 @@ where
         |_| {},
     )
     .await?;
+    telemetry.record(&critic_out);
 
     if cancel.is_cancelled() {
         emit(EngineEvent::RunFinished {
@@ -1302,8 +1306,6 @@ where
     let mut final_content = String::new();
     let mut final_artifacts: Vec<VibecoderArtifact> = Vec::new();
     let mut run_batch_id: Option<String> = None;
-    let mut last_eval_tokens: Option<u64> = None;
-    let mut last_tok_per_sec: Option<f32> = None;
 
     if builder_model.starts_with("cli:") {
         emit(EngineEvent::BrainStep {
@@ -1452,8 +1454,7 @@ where
                     |_| {},
                 )
                 .await?;
-                last_eval_tokens = out.eval_tokens;
-                last_tok_per_sec = out.tokens_per_sec;
+                telemetry.record(&out);
 
                 if cancel.is_cancelled() {
                     turn_content = out.content;
@@ -1513,8 +1514,7 @@ where
                     |_| {},
                 )
                 .await?;
-                last_eval_tokens = synth.eval_tokens;
-                last_tok_per_sec = synth.tokens_per_sec;
+                telemetry.record(&synth);
                 turn_content = synth.content;
             }
 
@@ -1591,6 +1591,7 @@ where
                     |_| {},
                 )
                 .await?;
+                telemetry.record(&rev);
                 if rev.content.trim().to_uppercase().starts_with("FIX:") {
                     emit(EngineEvent::AgentHandoff {
                         run_id: req.run_id.clone(),
@@ -1711,8 +1712,8 @@ where
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
             cancelled: true,
-            eval_tokens: last_eval_tokens,
-            tokens_per_sec: last_tok_per_sec,
+            eval_tokens: None,
+            tokens_per_sec: None,
         });
         return Ok(final_content);
     }
@@ -1786,12 +1787,18 @@ where
         });
     }
 
+    let (eval_tokens, tokens_per_sec) = if cancel.is_cancelled() {
+        (None, None)
+    } else {
+        telemetry.finish()
+    };
+
     emit(EngineEvent::RunFinished {
         run_id: req.run_id.clone(),
         elapsed_ms: run_start.elapsed().as_millis() as u64,
         cancelled: cancel.is_cancelled(),
-        eval_tokens: last_eval_tokens,
-        tokens_per_sec: last_tok_per_sec,
+        eval_tokens,
+        tokens_per_sec,
     });
 
     Ok(final_content)

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { previewFileDiff } from "../lib/bridge";
 import { UI_TEXT, type Lang } from "../lib/i18n";
+import { buildBatchApplyItems, resolvePreviewHtml } from "../lib/v4Helpers";
 import {
   LANE_COLORS,
   type BatchApplyItem,
@@ -35,6 +36,7 @@ interface BrainDrawerProps {
   workspaceFiles: WorkspaceFileEntry[];
   onRefreshFiles: () => void;
   batchArtifacts: VibecoderArtifact[];
+  diffRefreshKey: number;
   checkpoints: CheckpointRecord[];
   onApplyArtifact: (relPath: string, content: string, label: string) => Promise<void>;
   onApplyBatch: (items: BatchApplyItem[], label: string) => Promise<void>;
@@ -95,6 +97,7 @@ export function BrainDrawer({
   workspaceFiles,
   onRefreshFiles,
   batchArtifacts,
+  diffRefreshKey,
   checkpoints,
   onApplyArtifact,
   onApplyBatch,
@@ -147,6 +150,7 @@ export function BrainDrawer({
     setLastWorkspacePath(workspacePath);
     setWorkspaceDraft(workspacePath);
     setConfirmVerifyOpen(false);
+    setEditedContents({});
   }
 
   const effectiveContent = activeArt
@@ -172,6 +176,7 @@ export function BrainDrawer({
       !workspacePath
     ) {
       setDiffPreview(null);
+      setDiffError(null);
       return;
     }
     let cancelled = false;
@@ -192,7 +197,16 @@ export function BrainDrawer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, activeTab, vibeSubTab, activeArt, workspacePath, resolvedPath, effectiveContent]);
+  }, [
+    open,
+    activeTab,
+    vibeSubTab,
+    activeArt,
+    workspacePath,
+    resolvedPath,
+    effectiveContent,
+    diffRefreshKey,
+  ]);
 
   if (!open) return null;
 
@@ -205,15 +219,11 @@ export function BrainDrawer({
         : "cargo check --workspace / npm run build";
 
   // Scope Apply All strictly to the currently inspected message, deduped by filePath (latest wins), preserving any user edits.
-  const dedupBatchMap = new Map<string, string>();
-  for (const a of batchArtifacts) {
-    if (a.filePath) {
-      dedupBatchMap.set(a.filePath, editedContents[a.id] ?? a.content);
-    }
-  }
-  const batchableArtifacts: BatchApplyItem[] = Array.from(
-    dedupBatchMap.entries()
-  ).map(([relPath, content]) => ({ relPath, content }));
+  const batchableArtifacts: BatchApplyItem[] = buildBatchApplyItems(
+    batchArtifacts,
+    editedContents
+  );
+  const livePreviewHtml = resolvePreviewHtml(activeArt, effectiveContent, isEdited);
 
   // Group checkpoints by batchId for 1-click full multi-file rollback.
   const batchIds = Array.from(
@@ -503,10 +513,10 @@ export function BrainDrawer({
                 </div>
               )}
 
-              {activeArt?.previewHtml ? (
+              {livePreviewHtml ? (
                 <iframe
                   title="Vibecoder Live Preview"
-                  srcDoc={injectPreviewSandboxCsp(activeArt.previewHtml)}
+                  srcDoc={injectPreviewSandboxCsp(livePreviewHtml)}
                   sandbox="allow-scripts"
                   referrerPolicy="no-referrer"
                   className="min-h-0 w-full flex-1 bg-canvas"
@@ -545,17 +555,25 @@ export function BrainDrawer({
                       {batchableArtifacts.length > 1 && (
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            if (!workspacePath) {
+                              void onPickWorkspaceFolder();
+                              return;
+                            }
                             void onApplyBatch(
                               batchableArtifacts,
                               `Batch (${batchableArtifacts.length} files)`
-                            )
-                          }
+                            );
+                          }}
                           className="shrink-0 rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/25"
                         >
-                          {isTr
-                            ? `Tümünü Uygula (${batchableArtifacts.length})`
-                            : `Apply All (${batchableArtifacts.length})`}
+                          {!workspacePath
+                            ? isTr
+                              ? "Klasör Seç (⌘O)"
+                              : "Select Folder (⌘O)"
+                            : isTr
+                              ? `Tümünü Uygula (${batchableArtifacts.length})`
+                              : `Apply All (${batchableArtifacts.length})`}
                         </button>
                       )}
                     </div>
@@ -772,8 +790,21 @@ export function BrainDrawer({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setConfirmVerifyOpen(true)}
-                  disabled={verifyingWorkspace}
+                  onClick={() => {
+                    if (!workspacePath) {
+                      void onPickWorkspaceFolder();
+                      return;
+                    }
+                    setConfirmVerifyOpen(true);
+                  }}
+                  disabled={verifyingWorkspace || !workspacePath}
+                  title={
+                    !workspacePath
+                      ? isTr
+                        ? "Derleme Kontrolü için önce klasör seçin (⌘O)"
+                        : "Select a workspace folder first (⌘O)"
+                      : undefined
+                  }
                   className="shrink-0 rounded-md border border-lane-build/60 bg-lane-build/10 px-2 py-1.5 text-[11px] font-medium text-lane-build hover:bg-lane-build/20 disabled:opacity-50"
                 >
                   {verifyingWorkspace

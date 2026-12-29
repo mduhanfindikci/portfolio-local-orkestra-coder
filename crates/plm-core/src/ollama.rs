@@ -85,11 +85,87 @@ struct OllamaChunkMessage {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParsedStreamChunk {
+    pub content: Option<String>,
+    pub thinking: Option<String>,
+    pub done: bool,
+    pub eval_count: Option<u64>,
+    pub eval_duration_ns: Option<u64>,
+}
+
+/// Builds the exact serialized JSON payload sent to Ollama `/api/chat`.
+pub fn build_chat_request_json(
+    model: &str,
+    messages: Vec<OllamaMessage>,
+    allow_thinking: bool,
+    context_window: Option<u32>,
+) -> serde_json::Value {
+    let options = clamp_context_window(context_window).map(|num_ctx| OllamaOptions { num_ctx });
+    let payload = OllamaChatRequest {
+        model: model.to_string(),
+        messages,
+        stream: true,
+        think: Some(allow_thinking),
+        options,
+    };
+    serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null)
+}
+
+/// Parses one NDJSON line from Ollama's `/api/chat` stream.
+pub fn parse_stream_chunk_line(line: &str) -> Option<ParsedStreamChunk> {
+    let parsed: OllamaStreamChunk = serde_json::from_str(line).ok()?;
+    let (content, thinking) = match parsed.message {
+        Some(m) => (m.content, m.thinking),
+        None => (None, None),
+    };
+    Some(ParsedStreamChunk {
+        content,
+        thinking,
+        done: parsed.done.unwrap_or(false),
+        eval_count: parsed.eval_count,
+        eval_duration_ns: parsed.eval_duration,
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct OllamaOutput {
     pub content: String,
     pub thinking: String,
     pub eval_tokens: Option<u64>,
+    pub eval_duration_ns: Option<u64>,
     pub tokens_per_sec: Option<f32>,
+}
+
+/// Aggregates real measured Ollama token counts & evaluation durations across multi-stage runs
+/// so `tokens_per_sec` reflects true weighted average throughput rather than only the final stage.
+#[derive(Debug, Default, Clone)]
+pub struct OllamaTelemetryAccum {
+    total_eval_tokens: u64,
+    total_eval_duration_ns: u64,
+}
+
+impl OllamaTelemetryAccum {
+    pub fn record(&mut self, out: &OllamaOutput) {
+        if let (Some(tok), Some(ns)) = (out.eval_tokens, out.eval_duration_ns) {
+            if tok > 0 && ns > 0 {
+                self.total_eval_tokens = self.total_eval_tokens.saturating_add(tok);
+                self.total_eval_duration_ns = self.total_eval_duration_ns.saturating_add(ns);
+            }
+        }
+    }
+
+    pub fn finish(&self) -> (Option<u64>, Option<f32>) {
+        if self.total_eval_tokens == 0 || self.total_eval_duration_ns == 0 {
+            return (None, None);
+        }
+        (
+            Some(self.total_eval_tokens),
+            compute_tokens_per_sec(
+                Some(self.total_eval_tokens),
+                Some(self.total_eval_duration_ns),
+            ),
+        )
+    }
 }
 
 /// Accumulates raw bytes and extracts complete `\n`-delimited lines BEFORE UTF-8 decoding,
@@ -177,15 +253,7 @@ where
     FThink: FnMut(&str) + Send,
 {
     let client = shared_ollama_client()?;
-    let options = clamp_context_window(context_window).map(|num_ctx| OllamaOptions { num_ctx });
-
-    let payload = OllamaChatRequest {
-        model: model.to_string(),
-        messages,
-        stream: true,
-        think: Some(allow_thinking),
-        options,
-    };
+    let payload = build_chat_request_json(model, messages, allow_thinking, context_window);
 
     let resp = tokio::select! {
         biased;
@@ -194,6 +262,7 @@ where
                 content: String::new(),
                 thinking: String::new(),
                 eval_tokens: None,
+                eval_duration_ns: None,
                 tokens_per_sec: None,
             });
         }
@@ -211,6 +280,7 @@ where
     let mut full_content = String::new();
     let mut full_thinking = String::new();
     let mut eval_tokens: Option<u64> = None;
+    let mut eval_duration_ns: Option<u64> = None;
     let mut tokens_per_sec: Option<f32> = None;
 
     while let Some(item) = tokio::select! {
@@ -225,29 +295,29 @@ where
         let lines = line_buf.push_chunk(&chunk)?;
 
         for line in lines {
-            if let Ok(parsed) = serde_json::from_str::<OllamaStreamChunk>(&line) {
-                if let Some(msg) = parsed.message {
-                    if let Some(th) = msg.thinking {
-                        if !th.is_empty() {
-                            full_thinking.push_str(&th);
-                            on_thinking(&th);
-                        }
-                    }
-                    if let Some(ct) = msg.content {
-                        if !ct.is_empty() {
-                            full_content.push_str(&ct);
-                            on_content(&ct);
-                        }
+            if let Some(parsed) = parse_stream_chunk_line(&line) {
+                if let Some(th) = parsed.thinking {
+                    if !th.is_empty() {
+                        full_thinking.push_str(&th);
+                        on_thinking(&th);
                     }
                 }
-                if parsed.done.unwrap_or(false) {
+                if let Some(ct) = parsed.content {
+                    if !ct.is_empty() {
+                        full_content.push_str(&ct);
+                        on_content(&ct);
+                    }
+                }
+                if parsed.done {
                     eval_tokens = parsed.eval_count;
+                    eval_duration_ns = parsed.eval_duration_ns;
                     tokens_per_sec =
-                        compute_tokens_per_sec(parsed.eval_count, parsed.eval_duration);
+                        compute_tokens_per_sec(parsed.eval_count, parsed.eval_duration_ns);
                     return Ok(OllamaOutput {
                         content: full_content,
                         thinking: full_thinking,
                         eval_tokens,
+                        eval_duration_ns,
                         tokens_per_sec,
                     });
                 }
@@ -255,19 +325,21 @@ where
         }
     }
 
-    if let Some(tail) = line_buf.flush_remaining() {
-        if let Ok(parsed) = serde_json::from_str::<OllamaStreamChunk>(&tail) {
-            if let Some(msg) = parsed.message {
-                if let Some(ct) = msg.content {
+    if !cancel.is_cancelled() {
+        if let Some(tail) = line_buf.flush_remaining() {
+            if let Some(parsed) = parse_stream_chunk_line(&tail) {
+                if let Some(ct) = parsed.content {
                     if !ct.is_empty() {
                         full_content.push_str(&ct);
                         on_content(&ct);
                     }
                 }
-            }
-            if parsed.done.unwrap_or(false) {
-                eval_tokens = parsed.eval_count;
-                tokens_per_sec = compute_tokens_per_sec(parsed.eval_count, parsed.eval_duration);
+                if parsed.done {
+                    eval_tokens = parsed.eval_count;
+                    eval_duration_ns = parsed.eval_duration_ns;
+                    tokens_per_sec =
+                        compute_tokens_per_sec(parsed.eval_count, parsed.eval_duration_ns);
+                }
             }
         }
     }
@@ -276,6 +348,7 @@ where
         content: full_content,
         thinking: full_thinking,
         eval_tokens,
+        eval_duration_ns,
         tokens_per_sec,
     })
 }
