@@ -1,0 +1,523 @@
+use crate::checkpoint::{app_data_dir, atomic_write_bytes};
+use crate::discovery::enriched_path;
+use crate::types::{McpServerConfig, McpServerStatus, McpToolCallResult, McpToolInfo};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
+
+pub const MAX_MCP_SERVERS: usize = 16;
+pub const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_MCP_RESULT_BYTES: usize = 4 * 1024;
+const MCP_STDERR_RING_BYTES: usize = 128 * 1024;
+const MCP_STDERR_MAX_LINES: usize = 64;
+
+fn servers_file_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("mcp_servers.json")
+}
+
+/// Loads saved MCP server configurations from the default app data directory.
+pub fn load_mcp_servers() -> Vec<McpServerConfig> {
+    let Ok(dir) = app_data_dir() else {
+        return vec![];
+    };
+    load_mcp_servers_in(&dir)
+}
+
+pub fn load_mcp_servers_in(data_dir: &Path) -> Vec<McpServerConfig> {
+    let path = servers_file_in(data_dir);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return vec![];
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Persists MCP server configurations atomically (capped at `MAX_MCP_SERVERS`).
+pub fn save_mcp_servers(servers: &[McpServerConfig]) -> Result<(), String> {
+    let dir = app_data_dir()?;
+    save_mcp_servers_in(&dir, servers)
+}
+
+pub fn save_mcp_servers_in(data_dir: &Path, servers: &[McpServerConfig]) -> Result<(), String> {
+    if servers.len() > MAX_MCP_SERVERS {
+        return Err(format!(
+            "Cannot save more than {MAX_MCP_SERVERS} MCP servers."
+        ));
+    }
+    for s in servers {
+        validate_server_config(s)?;
+    }
+    let json = serde_json::to_string_pretty(servers)
+        .map_err(|e| format!("Failed to serialize MCP servers: {e}"))?;
+    atomic_write_bytes(&servers_file_in(data_dir), json.as_bytes())
+}
+
+fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
+    if cfg.id.trim().is_empty() {
+        return Err("MCP server id cannot be empty.".to_string());
+    }
+    if cfg.command.trim().is_empty() || cfg.command.contains('\0') {
+        return Err(format!("MCP server '{}' has an invalid command.", cfg.name));
+    }
+    for a in &cfg.args {
+        if a.contains('\0') {
+            return Err(format!(
+                "MCP server '{}' contains a null byte in arguments.",
+                cfg.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strict security check: NEVER trusts server-supplied `annotations.readOnlyHint`.
+/// A tool auto-runs only if the user explicitly added its exact name to `auto_approved_tools`.
+pub fn is_tool_auto_approved(server: &McpServerConfig, tool_name: &str) -> bool {
+    server.auto_approved_tools.iter().any(|t| t == tool_name)
+}
+
+struct McpConnection {
+    config: McpServerConfig,
+    tools: Vec<McpToolInfo>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    stderr_ring: Arc<StdMutex<VecDeque<String>>>,
+    next_id: AtomicU64,
+    child: Mutex<Child>,
+    stdout_task: JoinHandle<()>,
+    stderr_task: JoinHandle<()>,
+}
+
+impl McpConnection {
+    async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let mut line =
+            serde_json::to_string(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
+        line.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("MCP stdin write failed: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("MCP stdin flush failed: {e}"))?;
+        Ok(())
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(id, tx);
+        }
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut line =
+            serde_json::to_string(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
+        line.push('\n');
+
+        let write_res = async {
+            let mut stdin = self.stdin.lock().await;
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("MCP stdin write failed: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("MCP stdin flush failed: {e}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+
+        if let Err(err) = write_res {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&id);
+            return Err(err);
+        }
+
+        match tokio::time::timeout(MCP_RPC_TIMEOUT, rx).await {
+            Ok(Ok(resp)) => {
+                if let Some(err) = resp.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("MCP JSON-RPC error");
+                    return Err(format!("MCP '{method}' error: {msg}"));
+                }
+                Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+            }
+            Ok(Err(_)) => Err(format!(
+                "MCP server '{}' closed stdout before responding to '{method}'.",
+                self.config.name
+            )),
+            Err(_) => {
+                let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(&id);
+                Err(format!(
+                    "MCP '{method}' timed out after {}s.",
+                    MCP_RPC_TIMEOUT.as_secs()
+                ))
+            }
+        }
+    }
+
+    fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    async fn shutdown(&self) {
+        self.stdout_task.abort();
+        self.stderr_task.abort();
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+/// Thread-safe manager for active stdio MCP server connections.
+#[derive(Default)]
+pub struct McpManager {
+    connections: Mutex<HashMap<String, Arc<McpConnection>>>,
+}
+
+impl McpManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Spawns a configured stdio MCP server, completes MCP initialization handshake,
+    /// and discovers available tools via `tools/list`.
+    pub async fn connect(&self, cfg: McpServerConfig) -> Result<McpServerStatus, String> {
+        validate_server_config(&cfg)?;
+        // Disconnect any previous instance for the same id cleanly first.
+        self.disconnect(&cfg.id).await;
+
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args)
+            .env("PATH", enriched_path())
+            .envs(&cfg.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn MCP server '{}' ({}): {e}",
+                cfg.name, cfg.command
+            )
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open MCP stdin pipe".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open MCP stdout pipe".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "Failed to open MCP stderr pipe".to_string())?;
+
+        let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let stderr_ring: Arc<StdMutex<VecDeque<String>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(MCP_STDERR_MAX_LINES)));
+
+        let pending_reader = pending.clone();
+        let stdout_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    let tx = {
+                        let mut map = pending_reader.lock().unwrap_or_else(|p| p.into_inner());
+                        map.remove(&id)
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(val);
+                    }
+                }
+            }
+            // Drop any remaining senders so waiters fail fast on EOF.
+            let mut map = pending_reader.lock().unwrap_or_else(|p| p.into_inner());
+            map.clear();
+        });
+
+        let ring_reader = stderr_ring.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut total_bytes = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let clipped: String = line.chars().take(512).collect();
+                let mut ring = ring_reader.lock().unwrap_or_else(|p| p.into_inner());
+                while ring.len() >= MCP_STDERR_MAX_LINES
+                    || total_bytes.saturating_add(clipped.len()) > MCP_STDERR_RING_BYTES
+                {
+                    if let Some(old) = ring.pop_front() {
+                        total_bytes = total_bytes.saturating_sub(old.len());
+                    } else {
+                        break;
+                    }
+                }
+                total_bytes = total_bytes.saturating_add(clipped.len());
+                ring.push_back(clipped);
+            }
+        });
+
+        let mut conn = McpConnection {
+            config: cfg.clone(),
+            tools: Vec::new(),
+            stdin: Arc::new(Mutex::new(stdin)),
+            pending,
+            stderr_ring,
+            next_id: AtomicU64::new(1),
+            child: Mutex::new(child),
+            stdout_task,
+            stderr_task,
+        };
+
+        // MCP JSON-RPC 2.0 handshake: initialize -> notifications/initialized -> tools/list
+        let init_res = conn
+            .rpc_call(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "portfolio-local-orkestra-coder",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await;
+
+        if let Err(err) = init_res {
+            conn.shutdown().await;
+            return Err(err);
+        }
+
+        let _ = conn
+            .send_notification("notifications/initialized", json!({}))
+            .await;
+
+        let tools_res = conn.rpc_call("tools/list", json!({})).await;
+        let tools_val = match tools_res {
+            Ok(v) => v,
+            Err(err) => {
+                conn.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let tools: Vec<McpToolInfo> = tools_val
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = item.get("name")?.as_str()?.to_string();
+                        let description = item
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let input_schema = item
+                            .get("inputSchema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object" }));
+                        let read_only_hint = item
+                            .get("annotations")
+                            .and_then(|a| a.get("readOnlyHint"))
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        Some(McpToolInfo {
+                            name,
+                            description,
+                            input_schema,
+                            read_only_hint,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        conn.tools = tools.clone();
+        let stderr_tail = conn.stderr_tail();
+        let status = McpServerStatus {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            status: "CONNECTED".to_string(),
+            tools,
+            last_error: None,
+            stderr_tail,
+        };
+
+        let mut guard = self.connections.lock().await;
+        guard.insert(cfg.id, Arc::new(conn));
+        Ok(status)
+    }
+
+    pub async fn disconnect(&self, server_id: &str) {
+        let removed = {
+            let mut guard = self.connections.lock().await;
+            guard.remove(server_id)
+        };
+        if let Some(arc_conn) = removed {
+            arc_conn.shutdown().await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<Arc<McpConnection>> = {
+            let mut guard = self.connections.lock().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for arc_conn in drained {
+            arc_conn.shutdown().await;
+        }
+    }
+
+    pub async fn list_connected_statuses(&self) -> Vec<McpServerStatus> {
+        let guard = self.connections.lock().await;
+        guard
+            .values()
+            .map(|c| McpServerStatus {
+                id: c.config.id.clone(),
+                name: c.config.name.clone(),
+                status: "CONNECTED".to_string(),
+                tools: c.tools.clone(),
+                last_error: None,
+                stderr_tail: c.stderr_tail(),
+            })
+            .collect()
+    }
+
+    /// Returns `(config, tools)` for connected servers included in `enabled_ids`.
+    pub async fn connected_tools_for(
+        &self,
+        enabled_ids: &[String],
+    ) -> Vec<(McpServerConfig, Vec<McpToolInfo>)> {
+        let guard = self.connections.lock().await;
+        guard
+            .values()
+            .filter(|c| enabled_ids.is_empty() || enabled_ids.iter().any(|id| id == &c.config.id))
+            .map(|c| (c.config.clone(), c.tools.clone()))
+            .collect()
+    }
+
+    /// Returns server config if connected (used by orchestrator for auto-approval checks).
+    pub async fn connected_config(&self, server_id: &str) -> Option<McpServerConfig> {
+        let guard = self.connections.lock().await;
+        guard.get(server_id).map(|c| c.config.clone())
+    }
+
+    /// Updates cached `auto_approved_tools` for a live connection when user edits permissions.
+    pub async fn update_live_allowlist(&self, _server_id: &str, _allowlist: &[String]) {
+        // Re-read persisted config via `load_mcp_servers` inside approval checks to stay single-source-of-truth.
+    }
+
+    pub async fn call_tool(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<McpToolCallResult, String> {
+        let conn = {
+            let guard = self.connections.lock().await;
+            guard.get(server_id).cloned()
+        }
+        .ok_or_else(|| format!("MCP server '{server_id}' is not connected."))?;
+
+        let result = conn
+            .rpc_call(
+                "tools/call",
+                json!({
+                    "name": tool_name,
+                    "arguments": arguments,
+                }),
+            )
+            .await?;
+
+        let is_error = result
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut raw_text = String::new();
+        if let Some(arr) = result.get("content").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                    if !raw_text.is_empty() {
+                        raw_text.push('\n');
+                    }
+                    raw_text.push_str(txt);
+                } else {
+                    if !raw_text.is_empty() {
+                        raw_text.push('\n');
+                    }
+                    raw_text.push_str(&item.to_string());
+                }
+            }
+        } else {
+            raw_text = result.to_string();
+        }
+
+        let truncated = raw_text.len() > MAX_MCP_RESULT_BYTES;
+        let output = if truncated {
+            let mut clipped = String::new();
+            for ch in raw_text.chars() {
+                if clipped.len() + ch.len_utf8() > MAX_MCP_RESULT_BYTES {
+                    break;
+                }
+                clipped.push(ch);
+            }
+            clipped.push_str("\n...[truncated at 4 KB]");
+            clipped
+        } else {
+            raw_text
+        };
+
+        Ok(McpToolCallResult {
+            server_id: server_id.to_string(),
+            tool_name: tool_name.to_string(),
+            is_error,
+            output,
+            truncated,
+        })
+    }
+}

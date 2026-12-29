@@ -2,6 +2,7 @@ pub mod checkpoint;
 pub mod cli_runner;
 pub mod desktop_bridge;
 pub mod discovery;
+pub mod mcp_client;
 pub mod memory;
 pub mod ollama;
 pub mod orchestrator;
