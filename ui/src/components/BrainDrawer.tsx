@@ -129,7 +129,12 @@ export function BrainDrawer({
   const [confirmVerifyOpen, setConfirmVerifyOpen] = useState<boolean>(false);
   const [lastWorkspacePath, setLastWorkspacePath] = useState<string>(workspacePath);
   const [workspaceDraft, setWorkspaceDraft] = useState<string>(workspacePath);
-  const [codeViewMode, setCodeViewMode] = useState<"diff" | "raw">("diff");
+  const [codeViewMode, setCodeViewMode] = useState<"diff" | "edit" | "raw">(
+    "diff"
+  );
+  const [editedContents, setEditedContents] = useState<Record<string, string>>(
+    {}
+  );
   const [diffPreview, setDiffPreview] = useState<FileDiffPreview | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
 
@@ -144,31 +149,50 @@ export function BrainDrawer({
     setConfirmVerifyOpen(false);
   }
 
+  const effectiveContent = activeArt
+    ? (editedContents[activeArt.id] ?? activeArt.content)
+    : "";
+  const isEdited = Boolean(
+    activeArt &&
+      editedContents[activeArt.id] !== undefined &&
+      editedContents[activeArt.id] !== activeArt.content
+  );
+
   const resolvedPath =
     targetFileInput.trim() ||
     activeArt?.filePath ||
     "vibecode-output.html";
 
   useEffect(() => {
-    if (!open || activeTab !== "vibecoder" || vibeSubTab !== "code" || !activeArt || !workspacePath) {
+    if (
+      !open ||
+      activeTab !== "vibecoder" ||
+      vibeSubTab !== "code" ||
+      !activeArt ||
+      !workspacePath
+    ) {
+      setDiffPreview(null);
       return;
     }
     let cancelled = false;
     setDiffError(null);
-    previewFileDiff(workspacePath, resolvedPath, activeArt.content)
-      .then((res) => {
-        if (!cancelled) setDiffPreview(res);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setDiffPreview(null);
-          setDiffError(String(err));
-        }
-      });
+    const timer = window.setTimeout(() => {
+      previewFileDiff(workspacePath, resolvedPath, effectiveContent)
+        .then((res) => {
+          if (!cancelled) setDiffPreview(res);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setDiffPreview(null);
+            setDiffError(String(err));
+          }
+        });
+    }, 250);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [open, activeTab, vibeSubTab, activeArt, workspacePath, resolvedPath]);
+  }, [open, activeTab, vibeSubTab, activeArt, workspacePath, resolvedPath, effectiveContent]);
 
   if (!open) return null;
 
@@ -180,11 +204,11 @@ export function BrainDrawer({
         ? "dotnet build --nologo"
         : "cargo check --workspace / npm run build";
 
-  // Scope Apply All strictly to the currently inspected message, deduped by filePath (latest wins).
+  // Scope Apply All strictly to the currently inspected message, deduped by filePath (latest wins), preserving any user edits.
   const dedupBatchMap = new Map<string, string>();
   for (const a of batchArtifacts) {
     if (a.filePath) {
-      dedupBatchMap.set(a.filePath, a.content);
+      dedupBatchMap.set(a.filePath, editedContents[a.id] ?? a.content);
     }
   }
   const batchableArtifacts: BatchApplyItem[] = Array.from(
@@ -542,7 +566,7 @@ export function BrainDrawer({
                       <span className="truncate">
                         {t.workspaceFolder}:{" "}
                         <span className="font-mono text-ink-secondary">
-                          {workspacePath}
+                          {workspacePath || (isTr ? "(Seçilmedi)" : "(None)")}
                         </span>
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
@@ -552,10 +576,22 @@ export function BrainDrawer({
                           className={`rounded px-2 py-0.5 font-mono text-[10.5px] ${
                             codeViewMode === "diff"
                               ? "bg-elevated text-lane-build"
-                              : "text-ink-muted"
+                              : "text-ink-muted hover:text-ink-primary"
                           }`}
                         >
                           Diff
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCodeViewMode("edit")}
+                          className={`rounded px-2 py-0.5 font-mono text-[10.5px] ${
+                            codeViewMode === "edit"
+                              ? "bg-elevated text-lane-plan"
+                              : "text-ink-muted hover:text-ink-primary"
+                          }`}
+                        >
+                          {isTr ? "Düzenle" : "Edit"}
+                          {isEdited ? " •" : ""}
                         </button>
                         <button
                           type="button"
@@ -563,7 +599,7 @@ export function BrainDrawer({
                           className={`rounded px-2 py-0.5 font-mono text-[10.5px] ${
                             codeViewMode === "raw"
                               ? "bg-elevated text-ink-primary"
-                              : "text-ink-muted"
+                              : "text-ink-muted hover:text-ink-primary"
                           }`}
                         >
                           Raw
@@ -579,19 +615,29 @@ export function BrainDrawer({
                         placeholder={activeArt.filePath ?? "vibecode-output.html"}
                         className="min-w-0 flex-1 rounded-md border border-subtle bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink-primary focus:border-lane-plan focus:outline-none"
                       />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void onApplyArtifact(
-                            resolvedPath,
-                            activeArt.content,
-                            `Vibecoder: ${activeArt.title}`
-                          )
-                        }
-                        className="shrink-0 rounded-md bg-lane-build px-3 py-1.5 text-[11.5px] font-semibold text-canvas hover:opacity-90"
-                      >
-                        {t.applyBtn}
-                      </button>
+                      {workspacePath ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onApplyArtifact(
+                              resolvedPath,
+                              effectiveContent,
+                              `Vibecoder: ${activeArt.title}`
+                            )
+                          }
+                          className="shrink-0 rounded-md bg-lane-build px-3 py-1.5 text-[11.5px] font-semibold text-canvas hover:opacity-90"
+                        >
+                          {t.applyBtn}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void onPickWorkspaceFolder()}
+                          className="shrink-0 rounded-md bg-lane-plan px-3 py-1.5 text-[11.5px] font-semibold text-canvas hover:opacity-90"
+                        >
+                          {isTr ? "Klasör Seç (⌘O)" : "Select Folder (⌘O)"}
+                        </button>
+                      )}
                     </div>
 
                     {diffPreview && (
@@ -604,15 +650,33 @@ export function BrainDrawer({
                             : isTr
                               ? "Yeni dosya oluşturulacak"
                               : "Creating new file"}
+                          {isEdited ? (isTr ? " · Düzenlendi" : " · Edited") : ""}
                         </span>
-                        <span>
-                          <span className="text-lane-build">
-                            +{diffPreview.addedLines}
-                          </span>{" "}
-                          <span className="text-lane-err">
-                            -{diffPreview.removedLines}
+                        <div className="flex items-center gap-2">
+                          {isEdited && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditedContents((prev) => {
+                                  const next = { ...prev };
+                                  delete next[activeArt.id];
+                                  return next;
+                                })
+                              }
+                              className="text-lane-think hover:underline"
+                            >
+                              {isTr ? "Sıfırla" : "Reset"}
+                            </button>
+                          )}
+                          <span>
+                            <span className="text-lane-build">
+                              +{diffPreview.addedLines}
+                            </span>{" "}
+                            <span className="text-lane-err">
+                              -{diffPreview.removedLines}
+                            </span>
                           </span>
-                        </span>
+                        </div>
                       </div>
                     )}
                     {diffError && (
@@ -620,16 +684,31 @@ export function BrainDrawer({
                     )}
                   </div>
 
-                  {codeViewMode === "diff" && diffPreview ? (
+                  {codeViewMode === "edit" ? (
+                    <textarea
+                      value={effectiveContent}
+                      onChange={(e) =>
+                        setEditedContents((prev) => ({
+                          ...prev,
+                          [activeArt.id]: e.target.value,
+                        }))
+                      }
+                      spellCheck={false}
+                      className="min-h-0 flex-1 resize-none bg-input p-3.5 font-mono text-[12px] leading-relaxed text-ink-primary focus:outline-none"
+                    />
+                  ) : codeViewMode === "diff" && diffPreview ? (
                     <pre className="min-h-0 flex-1 overflow-auto bg-input p-3 font-mono text-[11.5px] leading-relaxed">
                       {diffPreview.unifiedDiff.split("\n").map((line, i) => {
-                        const cls = line.startsWith("+")
-                          ? "text-lane-build bg-lane-build/10 block px-1"
-                          : line.startsWith("-")
-                            ? "text-lane-err bg-lane-err/10 block px-1"
-                            : line.startsWith("@@")
-                              ? "text-lane-think block px-1"
-                              : "text-ink-secondary block px-1";
+                        const cls =
+                          line.startsWith("+++") || line.startsWith("---")
+                            ? "text-ink-muted font-semibold block px-1"
+                            : line.startsWith("+")
+                              ? "text-lane-build bg-lane-build/10 block px-1"
+                              : line.startsWith("-")
+                                ? "text-lane-err bg-lane-err/10 block px-1"
+                                : line.startsWith("@@")
+                                  ? "text-lane-think block px-1"
+                                  : "text-ink-secondary block px-1";
                         return (
                           <span key={i} className={cls}>
                             {line}
@@ -639,7 +718,7 @@ export function BrainDrawer({
                     </pre>
                   ) : (
                     <pre className="min-h-0 flex-1 overflow-auto bg-input p-3.5 font-mono text-[12px] leading-relaxed text-ink-primary">
-                      <code>{activeArt.content}</code>
+                      <code>{effectiveContent}</code>
                     </pre>
                   )}
                 </>

@@ -131,3 +131,92 @@ test("Rust IPC rejects duplicate run_id and masks MCP env secrets over IPC", () 
   assert.match(rustSrc, /contains_key\(&run_id\)/);
   assert.match(rustSrc, /"\*\*\*"/);
 });
+
+test("Workspace Trust: cmd_discover_system never silently auto-authorizes and v4 IPC commands exist", () => {
+  const rustSrc = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "src", "lib.rs"),
+    "utf8"
+  );
+  const discoverBlock = rustSrc.match(
+    /async fn cmd_discover_system[\s\S]*?\n\}/
+  );
+  assert.ok(discoverBlock, "cmd_discover_system must exist");
+  assert.doesNotMatch(discoverBlock[0], /authorized_workspace/);
+  assert.match(rustSrc, /cmd_get_desktop_dir/);
+  assert.match(rustSrc, /cmd_list_recent_workspaces/);
+  assert.match(rustSrc, /cmd_get_git_status/);
+  assert.match(rustSrc, /cmd_check_project_rules/);
+
+  const appSrc = readFileSync(path.join(uiRoot, "src", "App.tsx"), "utf8");
+  assert.doesNotMatch(appSrc, /snap\.workspacePath/);
+});
+
+test("WorkspaceHub and bridge support Desktop-default Finder picker and recent workspaces", () => {
+  const hubSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "WorkspaceHub.tsx"),
+    "utf8"
+  );
+  assert.match(hubSrc, /onPickFolder/);
+  assert.match(hubSrc, /recentWorkspaces/);
+  assert.match(hubSrc, /onSelectRecent/);
+  assert.match(hubSrc, /⌘O/);
+
+  const bridgeSrc = readFileSync(
+    path.join(uiRoot, "src", "lib", "bridge.ts"),
+    "utf8"
+  );
+  assert.match(bridgeSrc, /export async function getDesktopDir/);
+  assert.match(bridgeSrc, /export async function listRecentWorkspaces/);
+  assert.match(bridgeSrc, /export async function getGitStatus/);
+  assert.match(bridgeSrc, /export async function checkProjectRules/);
+  assert.match(bridgeSrc, /defaultPath/);
+});
+
+test("CommandPalette provides keyboard-navigable Cmd+K actions", () => {
+  const paletteSrc = readFileSync(
+    path.join(uiRoot, "src", "components", "CommandPalette.tsx"),
+    "utf8"
+  );
+  assert.match(paletteSrc, /ArrowDown/);
+  assert.match(paletteSrc, /ArrowUp/);
+  assert.match(paletteSrc, /Enter/);
+  assert.match(paletteSrc, /Escape/);
+  assert.match(paletteSrc, /role="dialog"/);
+});
+
+test("ModelPickerPopover exposes Ollama num_ctx context window presets", () => {
+  const src = readFileSync(
+    path.join(uiRoot, "src", "components", "ModelPickerPopover.tsx"),
+    "utf8"
+  );
+  assert.match(src, /contextWindow/);
+  assert.match(src, /8192/);
+  assert.match(src, /16384/);
+  assert.match(src, /32768/);
+});
+
+test("BrainDrawer supports Zed-style editable diff review with debounced preview and neutral diff headers", () => {
+  const src = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  assert.match(src, /"edit"/);
+  assert.match(src, /editedContents/);
+  assert.match(src, /setTimeout\([\s\S]*250/);
+  assert.match(src, /startsWith\("\+\+\+"\)/);
+  assert.match(src, /startsWith\("---"\)/);
+});
+
+test("App wires Cmd+K palette, Cmd+O workspace switcher, Git badge, Rules pill, searchable @file, and real tok/s telemetry", () => {
+  const appSrc = readFileSync(path.join(uiRoot, "src", "App.tsx"), "utf8");
+  assert.match(appSrc, /CommandPalette/);
+  assert.match(appSrc, /WorkspaceHub/);
+  assert.match(appSrc, /getGitStatus/);
+  assert.match(appSrc, /checkProjectRules/);
+  assert.match(appSrc, /attachSearch/);
+  assert.match(appSrc, /contextWindow/);
+  assert.match(appSrc, /tokensPerSec/);
+  assert.match(appSrc, /eval_tokens/);
+  assert.match(appSrc, /e\.key\.toLowerCase\(\)\s*===\s*"k"/);
+  assert.match(appSrc, /e\.key\.toLowerCase\(\)\s*===\s*"o"/);
+});

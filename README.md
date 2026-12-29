@@ -1,10 +1,11 @@
 # Portfolio Local Orkestra Coder
 
-**Native macOS Desktop Orchestrator (Rust `crates/plm-core` + Tauri v2 + React/Vite) built around four core engineering primitives:**
-1. **In-Chat Model & Per-Stage Routing (`Planner → Critic → Builder → Format Check`)** for local Ollama models and whitelisted CLI tools, with bounded Critic↔Builder refinement and `< 24 GB` unified-memory swap guards.
-2. **Workspace File Context (`@file`), Unified Diff & Atomic Batch SHA-256 Rollback** with symlink/traversal defense, Unix permission preservation, and multi-turn `batch_id` undo.
-3. **Universal Pure-Rust Stdio MCP Client (`mcp_client.rs`)** connecting to Unity MCP, Blender MCP, or custom local MCP servers with mid-run pause/resume approval gates (never auto-trusting `readOnlyHint`).
-4. **Allowlisted macOS Desktop App Bridges (`desktop_bridge.rs`)** opening authorized workspaces/files in **VS Code, Cursor, Unity, and Finder** (plus native Finder folder picking and macOS Dock reopen) with zero shell interpolation.
+**Native macOS Desktop Orchestrator (Rust `crates/plm-core` + Tauri v2 + React/Vite) built around five core engineering primitives:**
+1. **Workspace-First Hub (`⌘O`), Desktop-Default Finder Picker & Live Git Status** with **Workspace Trust** (zero silent folder auto-authorization on fresh boot), recent workspaces, auto-loaded project rules (`.orkestra/rules.md` / `CLAUDE.md`), and deep searchable `@file` context (depth 6, up to 500 files).
+2. **In-Chat Model, Context (`num_ctx`) & Per-Stage Routing (`Planner → Critic → Builder → Format Check`)** for local Ollama models (`8K / 16K / 32K` context + real measured `tok/s` from Ollama `eval_count`/`eval_duration`) and whitelisted CLI tools, with bounded Critic↔Builder refinement and `< 24 GB` unified-memory swap guards.
+3. **Zed-Style Editable Diff Review & Atomic Batch SHA-256 Rollback** with live debounced Rust Unified Diff, symlink/traversal defense, Unix permission preservation, and multi-turn `batch_id` undo.
+4. **Universal Pure-Rust Stdio MCP Client (`mcp_client.rs`)** connecting to Unity MCP, Blender MCP, or custom local MCP servers with mid-run pause/resume approval gates (never auto-trusting `readOnlyHint`).
+5. **Universal Command Palette (`⌘K`) & Allowlisted macOS Desktop App Bridges (`desktop_bridge.rs`)** opening authorized workspaces/files in **VS Code, Cursor, Unity, and Finder** (plus macOS Dock reopen) with zero shell interpolation.
 
 > Pure Rust async core (`tokio`, `reqwest`, `serde`) paired with macOS's built-in `WKWebView` via Tauri v2 — no bundled Chromium or Node.js runtime inside the macOS `.app` bundle.
 
@@ -26,7 +27,7 @@
 - **Isolated Preview:** Generated HTML/CSS/JS runs inside `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer">` with an injected `default-src 'none'` meta CSP (blocks network calls and parent DOM access).
 - **Honest Verification Separation:**
   - **`Format Check`** runs automatically and explicitly states it only validates non-empty output and balanced markdown code fences (` ``` `).
-  - **`Build Check`** runs actual `cargo check --workspace` or `npm run build` inside the authorized workspace **only after an explicit code-execution confirmation dialog** (and backend `confirmed: true` IPC guard), because build tools execute local scripts (`build.rs`, proc-macros, `package.json` scripts) including AI-generated edits.
+  - **`Build Check`** runs actual `cargo check --workspace`, `npm run build`, or `dotnet build --nologo` inside the authorized workspace **only after an explicit code-execution confirmation dialog** (and backend `confirmed: true` IPC guard), because build tools execute local scripts (`build.rs`, proc-macros, `package.json` scripts, MSBuild targets) including AI-generated edits.
 
 *(Secondary utilities: bilingual `EN / TR` UI, optional macOS `say --` voice summary, and optional system-prompt Role Presets accessible via `G`.)*
 

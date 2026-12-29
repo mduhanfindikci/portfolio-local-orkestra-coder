@@ -79,6 +79,12 @@ export interface ProjectEnvironment {
   installedApps: string[];
 }
 
+export interface GitStatusSummary {
+  isRepo: boolean;
+  branch?: string | null;
+  dirtyCount: number;
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -135,6 +141,8 @@ export interface ChatMessage {
   batchId?: string | null;
   batchFiles?: string[];
   elapsedMs?: number;
+  evalTokens?: number;
+  tokensPerSec?: number;
 }
 
 export interface ChatSession {
@@ -241,6 +249,8 @@ export type EngineEvent =
       run_id: string;
       elapsed_ms: number;
       cancelled: boolean;
+      eval_tokens?: number;
+      tokens_per_sec?: number;
     }
   | {
       type: "run_error";

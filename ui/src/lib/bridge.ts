@@ -4,6 +4,7 @@ import type {
   EngineEvent,
   ExecutionMode,
   FileDiffPreview,
+  GitStatusSummary,
   McpServerConfig,
   McpServerStatus,
   McpToolCallResult,
@@ -130,6 +131,7 @@ export async function startRun(payload: {
   maxTurns?: number;
   autoBuildCheckConfirmed?: boolean;
   enabledMcpServers?: string[];
+  contextWindow?: number | null;
 }): Promise<string> {
   if (isTauriRuntime()) {
     const { invoke } = await import("@tauri-apps/api/core");
@@ -151,6 +153,7 @@ export async function startRun(payload: {
         maxTurns: payload.maxTurns ?? null,
         autoBuildCheckConfirmed: payload.autoBuildCheckConfirmed ?? false,
         enabledMcpServers: payload.enabledMcpServers ?? [],
+        contextWindow: payload.contextWindow ?? null,
       },
     });
   }
@@ -450,11 +453,53 @@ export async function saveSessions(payload: string): Promise<void> {
   window.localStorage.setItem("plm_v2_sessions", payload);
 }
 
-export async function pickWorkspaceFolder(): Promise<string | null> {
+export async function pickWorkspaceFolder(
+  defaultPath?: string | null
+): Promise<string | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({ directory: true, multiple: false });
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: defaultPath ?? undefined,
+    });
     return typeof selected === "string" ? selected : null;
+  }
+  return null;
+}
+
+export async function getDesktopDir(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string | null>("cmd_get_desktop_dir");
+  }
+  return null;
+}
+
+export async function listRecentWorkspaces(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string[]>("cmd_list_recent_workspaces");
+  }
+  return [];
+}
+
+export async function getGitStatus(
+  workspace: string
+): Promise<GitStatusSummary> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<GitStatusSummary>("cmd_get_git_status", { workspace });
+  }
+  return { isRepo: false, branch: null, dirtyCount: 0 };
+}
+
+export async function checkProjectRules(
+  workspace: string
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string | null>("cmd_check_project_rules", { workspace });
   }
   return null;
 }

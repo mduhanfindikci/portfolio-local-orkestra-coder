@@ -1,22 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrainDrawer } from "./components/BrainDrawer";
+import {
+  CommandPalette,
+  type PaletteCommand,
+} from "./components/CommandPalette";
 import { MessageContent } from "./components/MessageContent";
 import { ModelPickerPopover } from "./components/ModelPickerPopover";
 import { ProfessionModal } from "./components/ProfessionModal";
+import { WorkspaceHub, workspaceBasename } from "./components/WorkspaceHub";
 import {
   applyBatchFiles,
   applyVibecodeFile,
   callMcpTool,
   cancelRun,
+  checkProjectRules,
   connectMcpServer,
   deleteMcpServer,
   detectProjectEnv,
   disconnectMcpServer,
   discoverSystem,
+  getDesktopDir,
+  getGitStatus,
   isTauriRuntime,
   listCheckpoints,
   listMcpServers,
   listMcpStatuses,
+  listRecentWorkspaces,
   listWorkspaceFiles,
   loadSessions,
   openInDesktopApp,
@@ -46,6 +55,7 @@ import {
   type CheckpointRecord,
   type EngineEvent,
   type ExecutionMode,
+  type GitStatusSummary,
   type McpServerConfig,
   type McpServerStatus,
   type PendingMcpApproval,
@@ -109,6 +119,8 @@ export function App() {
     useState<boolean>(false);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const [attachPickerOpen, setAttachPickerOpen] = useState<boolean>(false);
+  const [attachSearch, setAttachSearch] = useState<string>("");
+  const [contextWindow, setContextWindow] = useState<number | null>(null);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
 
@@ -121,10 +133,15 @@ export function App() {
   const [selectedArtifact, setSelectedArtifact] =
     useState<VibecoderArtifact | null>(null);
   const [profModalOpen, setProfModalOpen] = useState<boolean>(false);
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState<boolean>(false);
 
   const [workspacePath, setWorkspacePath] = useState<string>("");
+  const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>([]);
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
   const [projectEnv, setProjectEnv] = useState<ProjectEnvironment | null>(null);
+  const [gitStatus, setGitStatus] = useState<GitStatusSummary | null>(null);
+  const [projectRulesFile, setProjectRulesFile] = useState<string | null>(null);
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
   const [mcpStatuses, setMcpStatuses] = useState<McpServerStatus[]>([]);
@@ -161,53 +178,81 @@ export function App() {
     document.documentElement.lang = next;
   };
 
-  // Load saved sessions + discover local Mac AI on boot
-  const refreshSystem = useCallback(async (ws?: string) => {
-    setScanning(true);
-    try {
-      let activeWs = ws;
-      if (ws) {
-        activeWs = await setWorkspace(ws);
-        setWorkspacePath(activeWs);
-      }
-      const snap = await discoverSystem(activeWs, Boolean(ws));
-      setSystem(snap);
-      const resolvedWs = activeWs ?? snap.workspacePath;
-      if (resolvedWs && !ws) {
-        setWorkspacePath(resolvedWs);
-        await setWorkspace(resolvedWs).catch(() => {});
-      }
-      if (
-        resolvedWs &&
-        lastAuthWorkspaceRef.current &&
-        resolvedWs !== lastAuthWorkspaceRef.current
-      ) {
-        // Security: switching workspaces MUST clear build-script auto-opt-in & file attachments!
-        setAutoBuildCheckConfirmed(false);
-        setAttachedFiles([]);
-      }
-      if (resolvedWs) {
-        lastAuthWorkspaceRef.current = resolvedWs;
-        const files = await listWorkspaceFiles(resolvedWs).catch(() => []);
-        setWorkspaceFiles(files);
-        const env = await detectProjectEnv(resolvedWs).catch(() => null);
-        setProjectEnv(env);
-      }
-      const cps = await listCheckpoints().catch(() => []);
-      setCheckpoints(cps);
-      const [srvs, sts] = await Promise.all([
-        listMcpServers().catch(() => []),
-        listMcpStatuses().catch(() => []),
-      ]);
-      setMcpServers(srvs);
-      setMcpStatuses(sts);
-    } catch (err) {
-      setToast(String(err));
-      setTimeout(() => setToast(null), 3500);
-    } finally {
-      setScanning(false);
-    }
+  // Load saved sessions + discover local Mac AI on boot (Workspace Trust: zero silent auto-authorization!)
+  const refreshWorkspaceContext = useCallback(async (authorizedWs: string) => {
+    const [files, env, git, rules, recents] = await Promise.all([
+      listWorkspaceFiles(authorizedWs).catch(() => []),
+      detectProjectEnv(authorizedWs).catch(() => null),
+      getGitStatus(authorizedWs).catch(() => null),
+      checkProjectRules(authorizedWs).catch(() => null),
+      listRecentWorkspaces().catch(() => []),
+    ]);
+    setWorkspaceFiles(files);
+    setProjectEnv(env);
+    setGitStatus(git);
+    setProjectRulesFile(rules);
+    setRecentWorkspaces(recents);
   }, []);
+
+  const refreshSystem = useCallback(
+    async (ws?: string) => {
+      setScanning(true);
+      try {
+        let resolvedWs: string | null = null;
+        if (ws && ws.trim()) {
+          resolvedWs = await setWorkspace(ws);
+          setWorkspacePath(resolvedWs);
+        } else if (lastAuthWorkspaceRef.current) {
+          resolvedWs = lastAuthWorkspaceRef.current;
+        }
+
+        const [snap, recents, cps, srvs, sts] = await Promise.all([
+          discoverSystem(resolvedWs ?? undefined, Boolean(ws)),
+          listRecentWorkspaces().catch(() => []),
+          listCheckpoints().catch(() => []),
+          listMcpServers().catch(() => []),
+          listMcpStatuses().catch(() => []),
+        ]);
+        setSystem(snap);
+        setRecentWorkspaces(recents);
+        setCheckpoints(cps);
+        setMcpServers(srvs);
+        setMcpStatuses(sts);
+
+        // If no workspace is active yet, restore only the most recent explicitly user-trusted workspace.
+        // Never silently auto-authorize ~/Projeler or $HOME on fresh boot.
+        if (!resolvedWs && recents.length > 0) {
+          try {
+            resolvedWs = await setWorkspace(recents[0]);
+            setWorkspacePath(resolvedWs);
+          } catch {
+            resolvedWs = null;
+          }
+        }
+
+        if (
+          resolvedWs &&
+          lastAuthWorkspaceRef.current &&
+          resolvedWs !== lastAuthWorkspaceRef.current
+        ) {
+          // Security: switching workspaces MUST clear build-script auto-opt-in & file attachments!
+          setAutoBuildCheckConfirmed(false);
+          setAttachedFiles([]);
+          setAttachSearch("");
+        }
+        if (resolvedWs) {
+          lastAuthWorkspaceRef.current = resolvedWs;
+          await refreshWorkspaceContext(resolvedWs);
+        }
+      } catch (err) {
+        setToast(String(err));
+        setTimeout(() => setToast(null), 3500);
+      } finally {
+        setScanning(false);
+      }
+    },
+    [refreshWorkspaceContext]
+  );
 
   useEffect(() => {
     refreshSystem();
@@ -260,6 +305,11 @@ export function App() {
         listCheckpoints()
           .then((cps) => setCheckpoints(cps))
           .catch(() => {});
+        if (lastAuthWorkspaceRef.current) {
+          getGitStatus(lastAuthWorkspaceRef.current)
+            .then((g) => setGitStatus(g))
+            .catch(() => {});
+        }
         setToast(
           `Batch ${ev.batch_id}: ${ev.files.length} file(s) saved with SHA-256 backup`
         );
@@ -372,6 +422,8 @@ export function App() {
                   ...msg,
                   streaming: false,
                   elapsedMs: ev.elapsed_ms,
+                  evalTokens: ev.eval_tokens,
+                  tokensPerSec: ev.tokens_per_sec,
                 };
               }
 
@@ -403,16 +455,31 @@ export function App() {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [activeSession.messages.length, activeRunId]);
 
-  // Keyboard shortcuts: ⌘E (Brain Drawer), G (100 Professions)
+  // Keyboard shortcuts: ⌘K (Command Palette), ⌘O (Workspace Switcher), ⌘E (Pipeline Drawer), G (Role Presets)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        setWorkspaceModalOpen(false);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        setWorkspaceModalOpen((v) => !v);
+        setPaletteOpen(false);
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "e") {
         e.preventDefault();
         setDrawerOpen((v) => !v);
         return;
       }
       if (e.key === "Escape") {
+        setPaletteOpen(false);
+        setWorkspaceModalOpen(false);
         setProfModalOpen(false);
+        setAttachPickerOpen(false);
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -509,6 +576,7 @@ export function App() {
           maxTurns,
           autoBuildCheckConfirmed,
           enabledMcpServers,
+          contextWindow,
         });
       } catch (err) {
         setActiveRunId(null);
@@ -534,6 +602,7 @@ export function App() {
       activeSession,
       attachedFiles,
       autoBuildCheckConfirmed,
+      contextWindow,
       enabledMcpServers,
       executionMode,
       input,
@@ -580,23 +649,27 @@ export function App() {
     setRenamingSessionId(null);
   };
 
-  const handlePickFolder = async () => {
-    const picked = await pickWorkspaceFolder();
+  const handlePickFolder = useCallback(async () => {
+    const desktop = await getDesktopDir().catch(() => null);
+    const picked = await pickWorkspaceFolder(desktop);
     if (picked) {
       setAttachedFiles([]);
+      setAttachSearch("");
       await refreshSystem(picked);
     }
-  };
+  }, [refreshSystem]);
 
   const handleApplyBatch = async (items: BatchApplyItem[], label: string) => {
     try {
       const [batchId, recs] = await applyBatchFiles(workspacePath, items, label);
-      const [freshCps, files] = await Promise.all([
+      const [freshCps, files, git] = await Promise.all([
         listCheckpoints().catch(() => recs),
         listWorkspaceFiles(workspacePath).catch(() => []),
+        getGitStatus(workspacePath).catch(() => null),
       ]);
       setCheckpoints(freshCps);
       setWorkspaceFiles(files);
+      if (git) setGitStatus(git);
       setToast(`${batchId}: ${recs.length} file(s) saved with SHA-256 backup`);
       setTimeout(() => setToast(null), 3500);
     } catch (err) {
@@ -605,45 +678,57 @@ export function App() {
     }
   };
 
-  const handleUndoBatch = async (batchId: string) => {
-    try {
-      const restored = await undoBatch(batchId);
-      const [freshCps, files] = await Promise.all([
-        listCheckpoints().catch(() => []),
-        listWorkspaceFiles(workspacePath).catch(() => []),
-      ]);
-      setCheckpoints(freshCps);
-      setWorkspaceFiles(files);
-      setSessions((prev) =>
-        prev.map((s) => ({
-          ...s,
-          messages: s.messages.map((m) =>
-            m.batchId === batchId
-              ? { ...m, batchId: null, batchFiles: undefined }
-              : m
-          ),
-        }))
-      );
-      setToast(`Rolled back batch ${batchId} (${restored.length} file(s))`);
-      setTimeout(() => setToast(null), 3500);
-    } catch (err) {
-      setToast(String(err));
-    }
-  };
+  const handleUndoBatch = useCallback(
+    async (batchId: string) => {
+      try {
+        const restored = await undoBatch(batchId);
+        const [freshCps, files, git] = await Promise.all([
+          listCheckpoints().catch(() => []),
+          workspacePath
+            ? listWorkspaceFiles(workspacePath).catch(() => [])
+            : Promise.resolve([]),
+          workspacePath
+            ? getGitStatus(workspacePath).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        setCheckpoints(freshCps);
+        if (workspacePath) setWorkspaceFiles(files);
+        if (git) setGitStatus(git);
+        setSessions((prev) =>
+          prev.map((s) => ({
+            ...s,
+            messages: s.messages.map((m) =>
+              m.batchId === batchId
+                ? { ...m, batchId: null, batchFiles: undefined }
+                : m
+            ),
+          }))
+        );
+        setToast(`Rolled back batch ${batchId} (${restored.length} file(s))`);
+        setTimeout(() => setToast(null), 3500);
+      } catch (err) {
+        setToast(String(err));
+      }
+    },
+    [workspacePath]
+  );
 
-  const handleOpenDesktopApp = async (
-    appId: "vscode" | "cursor" | "unity" | "finder",
-    relPath?: string
-  ) => {
-    try {
-      const msg = await openInDesktopApp(workspacePath, appId, relPath);
-      setToast(msg);
-      setTimeout(() => setToast(null), 2500);
-    } catch (err) {
-      setToast(String(err));
-      setTimeout(() => setToast(null), 3500);
-    }
-  };
+  const handleOpenDesktopApp = useCallback(
+    async (
+      appId: "vscode" | "cursor" | "unity" | "finder",
+      relPath?: string
+    ) => {
+      try {
+        const msg = await openInDesktopApp(workspacePath, appId, relPath);
+        setToast(msg);
+        setTimeout(() => setToast(null), 2500);
+      } catch (err) {
+        setToast(String(err));
+        setTimeout(() => setToast(null), 3500);
+      }
+    },
+    [workspacePath]
+  );
 
   const handleResolveMcpApproval = async (approved: boolean) => {
     if (!pendingMcpApproval) return;
@@ -673,12 +758,14 @@ export function App() {
   ) => {
     try {
       const cp = await applyVibecodeFile(workspacePath, relPath, content, label);
-      const [freshCps, files] = await Promise.all([
+      const [freshCps, files, git] = await Promise.all([
         listCheckpoints().catch(() => [cp]),
         listWorkspaceFiles(workspacePath).catch(() => []),
+        getGitStatus(workspacePath).catch(() => null),
       ]);
       setCheckpoints(freshCps);
       setWorkspaceFiles(files);
+      if (git) setGitStatus(git);
       setToast(`${t.appliedToast}: ${relPath} (${cp.id})`);
       setTimeout(() => setToast(null), 3200);
     } catch (err) {
@@ -707,8 +794,14 @@ export function App() {
     try {
       const restored = await undoCheckpoint(cpId);
       setCheckpoints((prev) => prev.filter((c) => c.id !== cpId));
-      const files = await listWorkspaceFiles(workspacePath).catch(() => []);
-      setWorkspaceFiles(files);
+      if (workspacePath) {
+        const [files, git] = await Promise.all([
+          listWorkspaceFiles(workspacePath).catch(() => []),
+          getGitStatus(workspacePath).catch(() => null),
+        ]);
+        setWorkspaceFiles(files);
+        if (git) setGitStatus(git);
+      }
       setToast(`Restored: ${restored}`);
       setTimeout(() => setToast(null), 3000);
     } catch (err) {
@@ -743,6 +836,213 @@ export function App() {
     );
   }, [system]);
 
+  const latestBatchId = useMemo(
+    () => checkpoints.find((c) => Boolean(c.batchId))?.batchId ?? null,
+    [checkpoints]
+  );
+
+  const filteredAttachableFiles = useMemo(() => {
+    const q = attachSearch.trim().toLowerCase();
+    const filesOnly = workspaceFiles.filter((f) => !f.isDir);
+    if (!q) return filesOnly.slice(0, 60);
+    return filesOnly
+      .filter((f) => f.relPath.toLowerCase().includes(q))
+      .slice(0, 60);
+  }, [workspaceFiles, attachSearch]);
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const isTr = lang === "tr";
+    const list: PaletteCommand[] = [
+      {
+        id: "ws-pick",
+        group: isTr ? "Klasör" : "Workspace",
+        label: isTr
+          ? "Masaüstünden / Finder'dan Klasör Seç"
+          : "Choose Folder from Desktop / Finder",
+        subtitle: workspacePath || (isTr ? "Henüz klasör seçilmedi" : "No folder authorized"),
+        shortcut: "⌘O",
+        keywords: "desktop masaustu folder workspace finder open",
+        run: () => void handlePickFolder(),
+      },
+      {
+        id: "ws-hub",
+        group: isTr ? "Klasör" : "Workspace",
+        label: isTr ? "Son Çalışma Klasörleri" : "Switch Recent Workspace",
+        shortcut: "⌘O",
+        keywords: "recent switch project workspace",
+        run: () => setWorkspaceModalOpen(true),
+      },
+      ...recentWorkspaces.map((ws, i) => ({
+        id: `ws-recent-${i}`,
+        group: isTr ? "Son Proje" : "Recent",
+        label: workspaceBasename(ws),
+        subtitle: ws,
+        keywords: `workspace project ${ws}`,
+        run: () => void refreshSystem(ws),
+      })),
+    ];
+
+    if (workspacePath) {
+      const appEntries: Array<{
+        id: "vscode" | "cursor" | "unity" | "finder";
+        label: string;
+      }> = [
+        { id: "vscode", label: isTr ? "VS Code ile Aç" : "Open Workspace in VS Code" },
+        { id: "cursor", label: isTr ? "Cursor ile Aç" : "Open Workspace in Cursor" },
+        { id: "unity", label: isTr ? "Unity Editor ile Aç" : "Open Workspace in Unity" },
+        { id: "finder", label: isTr ? "Finder'da Göster" : "Reveal Workspace in Finder" },
+      ];
+      for (const app of appEntries) {
+        list.push({
+          id: `app-${app.id}`,
+          group: isTr ? "Masaüstü" : "Desktop App",
+          label: app.label,
+          subtitle: workspaceBasename(workspacePath),
+          keywords: `open desktop ${app.id}`,
+          run: () => void handleOpenDesktopApp(app.id),
+        });
+      }
+    }
+
+    list.push(
+      {
+        id: "model-auto",
+        group: "Model",
+        label: isTr ? "Model: Otomatik Yerel Ollama" : "Model: Auto-Route Local Ollama",
+        keywords: "model auto local ollama",
+        run: () => {
+          setPreferredModel("");
+          setStageModels({});
+        },
+      },
+      ...readyModels.map((m) => ({
+        id: `model-${m.id}`,
+        group: "Model",
+        label: `${isTr ? "Model Seç:" : "Switch Model:"} ${m.name}`,
+        subtitle: m.category === "ollama" ? "[LOCAL]" : "[EXTERNAL CLI]",
+        keywords: `model ${m.id} ${m.name}`,
+        run: () => {
+          setPreferredModel(m.id);
+          setStageModels({});
+        },
+      })),
+      {
+        id: "mode-toggle",
+        group: isTr ? "Mod" : "Mode",
+        label:
+          executionMode === "approved"
+            ? isTr
+              ? "Klasör İçi Otonom Moda Geç"
+              : "Switch to Workspace Autonomous Mode"
+            : isTr
+              ? "Onaylı (Varsayılan) Moda Geç"
+              : "Switch to Approved Mode (Default)",
+        keywords: "autonomous approved mode execution",
+        run: () => {
+          const next =
+            executionMode === "approved" ? "workspace_autonomous" : "approved";
+          setExecutionMode(next);
+          if (next === "approved") setAutoBuildCheckConfirmed(false);
+        },
+      },
+      {
+        id: "panel-brain",
+        group: isTr ? "Panel" : "Panel",
+        label: isTr ? "Ajan Akışı Çekmecesini Aç / Kapat" : "Toggle Agent Pipeline Drawer",
+        shortcut: "⌘E",
+        keywords: "pipeline brain drawer",
+        run: () => {
+          setDrawerTab("brain");
+          setDrawerOpen((v) => !v);
+        },
+      },
+      {
+        id: "panel-vibe",
+        group: isTr ? "Panel" : "Panel",
+        label: isTr ? "Vibecoder & Diff Stüdyosunu Aç" : "Open Vibecoder & Editable Diff",
+        keywords: "vibecoder preview diff code apply",
+        run: () => {
+          setDrawerTab("vibecoder");
+          setDrawerOpen(true);
+        },
+      },
+      {
+        id: "panel-apps",
+        group: isTr ? "Panel" : "Panel",
+        label: isTr ? "Apps & MCP Bağlantılarını Aç" : "Open Apps & MCP Connections",
+        keywords: "mcp unity blender apps tools",
+        run: () => {
+          setDrawerTab("apps");
+          setDrawerOpen(true);
+        },
+      }
+    );
+
+    if (latestBatchId) {
+      list.push({
+        id: "undo-last-batch",
+        group: isTr ? "Geri Alma" : "Rollback",
+        label: isTr
+          ? `Son Grubu Geri Al (${latestBatchId})`
+          : `Rollback Last Batch (${latestBatchId})`,
+        keywords: "rollback undo sha256 checkpoint batch",
+        run: () => void handleUndoBatch(latestBatchId),
+      });
+    }
+
+    list.push(
+      {
+        id: "action-new-chat",
+        group: isTr ? "Sohbet" : "Session",
+        label: isTr ? "Yeni Sohbet Başlat" : "Start New Chat",
+        keywords: "new chat session clear",
+        run: () => {
+          const fresh = createEmptySession(activeProfession);
+          setSessions((prev) => [fresh, ...prev]);
+          setActiveSessionId(fresh.id);
+          setInspectedMsgId(null);
+          setSelectedArtifact(null);
+        },
+      },
+      {
+        id: "action-prof",
+        group: isTr ? "Rol" : "Role",
+        label: isTr ? "Rol Profillerini Aç" : "Open Role Presets",
+        shortcut: "G",
+        keywords: "profession role preset",
+        run: () => setProfModalOpen(true),
+      },
+      {
+        id: "action-rescan",
+        group: isTr ? "Sistem" : "System",
+        label: isTr ? "Yerel Modelleri ve Git Durumunu Yenile" : "Rescan Local Models & Git Status",
+        keywords: "rescan ollama git refresh",
+        run: () => void refreshSystem(workspacePath || undefined),
+      },
+      {
+        id: "action-lang",
+        group: isTr ? "Dil" : "Language",
+        label: lang === "tr" ? "Switch Language to English (EN)" : "Dili Türkçeye Çevir (TR)",
+        keywords: "language english turkish tr en",
+        run: () => handleLangChange(lang === "tr" ? "en" : "tr"),
+      }
+    );
+
+    return list;
+  }, [
+    activeProfession,
+    executionMode,
+    handleOpenDesktopApp,
+    handlePickFolder,
+    handleUndoBatch,
+    lang,
+    latestBatchId,
+    readyModels,
+    recentWorkspaces,
+    refreshSystem,
+    workspacePath,
+  ]);
+
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-canvas text-ink-primary">
       {/* Calm macOS Native Top Bar */}
@@ -776,21 +1076,75 @@ export function App() {
 
           <span className="hidden text-subtle md:inline">/</span>
 
+          {/* Top-Bar Workspace Switcher (⌘O) + Live Git Branch/Dirty Badge */}
           <button
             type="button"
-            onClick={() => setProfModalOpen(true)}
-            className="hidden h-8 min-w-0 items-center gap-1.5 rounded-lg border border-subtle bg-canvas px-2.5 text-[12px] font-medium text-ink-primary hover:border-lane-plan/70 sm:flex"
-            title={`${t.professionsBtn} (G)`}
+            onClick={() => setWorkspaceModalOpen(true)}
+            className={`flex h-8 min-w-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
+              workspacePath
+                ? "border-subtle bg-canvas text-ink-primary hover:border-lane-build/70"
+                : "border-lane-plan/70 bg-lane-plan/15 text-lane-plan hover:bg-lane-plan/25"
+            }`}
+            title={
+              workspacePath
+                ? `${workspacePath} (⌘O)`
+                : lang === "tr"
+                  ? "Masaüstünden / Finder'dan Klasör Seç (⌘O)"
+                  : "Select Workspace Folder (⌘O)"
+            }
           >
-            <span className="max-w-[140px] truncate lg:max-w-[190px]">
-              {activeProfession.name}
+            <span className="max-w-[130px] truncate font-mono text-[11.5px] lg:max-w-[175px]">
+              {workspacePath
+                ? workspaceBasename(workspacePath)
+                : lang === "tr"
+                  ? "Klasör Seç"
+                  : "Select Folder"}
             </span>
-            <span className="text-[10px] text-ink-muted">▾</span>
+            {projectEnv && projectEnv.kind !== "generic" && (
+              <span className="hidden rounded bg-surface px-1 py-0.5 font-mono text-[9.5px] text-lane-think xl:inline">
+                {projectEnv.kind.toUpperCase()}
+              </span>
+            )}
+            {gitStatus?.isRepo && gitStatus.branch && (
+              <span
+                className="hidden items-center gap-1 rounded border border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary sm:inline-flex"
+                title={
+                  gitStatus.dirtyCount > 0
+                    ? `${gitStatus.branch} (${gitStatus.dirtyCount} modified)`
+                    : `${gitStatus.branch} (clean)`
+                }
+              >
+                <span className="max-w-[85px] truncate text-lane-build">
+                  {gitStatus.branch}
+                </span>
+                {gitStatus.dirtyCount > 0 && (
+                  <span className="text-lane-plan">
+                    · {gitStatus.dirtyCount}M
+                  </span>
+                )}
+              </span>
+            )}
+            <kbd className="hidden rounded border border-subtle bg-surface px-1 font-mono text-[9.5px] text-ink-muted md:inline">
+              ⌘O
+            </kbd>
           </button>
         </div>
 
         {/* Right Controls */}
         <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-subtle bg-canvas px-2 text-[11.5px] font-medium text-ink-secondary hover:border-lane-plan/70 hover:text-ink-primary"
+            title={lang === "tr" ? "Komut Paleti (⌘K)" : "Command Palette (⌘K)"}
+          >
+            <span className="hidden lg:inline">
+              {lang === "tr" ? "Komutlar" : "Commands"}
+            </span>
+            <kbd className="rounded border border-subtle bg-surface px-1 font-mono text-[10px] text-lane-plan">
+              ⌘K
+            </kbd>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -1099,6 +1453,17 @@ export function App() {
                     {t.emptySubtitle}
                   </p>
 
+                  {!workspacePath && (
+                    <WorkspaceHub
+                      lang={lang}
+                      mode="inline"
+                      activeWorkspace={workspacePath}
+                      recentWorkspaces={recentWorkspaces}
+                      onPickFolder={handlePickFolder}
+                      onSelectRecent={(ws) => refreshSystem(ws)}
+                    />
+                  )}
+
                   {/* 4 Crisp One-Click Starter Cards */}
                   <div className="mt-7 grid grid-cols-1 gap-3 sm:grid-cols-2">
                     {t.starters.map((card, i) => (
@@ -1190,9 +1555,22 @@ export function App() {
                                         .join(" → ")}
                                     </span>
                                   )}
-                                  {msg.elapsedMs && (
+                                  {(msg.tokensPerSec || msg.elapsedMs) && (
                                     <span className="font-mono text-[11px] text-ink-muted">
-                                      ({(msg.elapsedMs / 1000).toFixed(1)}s)
+                                      (
+                                      {msg.tokensPerSec
+                                        ? `${msg.tokensPerSec.toFixed(1)} tok/s`
+                                        : ""}
+                                      {msg.tokensPerSec && msg.evalTokens
+                                        ? ` · ${msg.evalTokens} tok`
+                                        : ""}
+                                      {msg.tokensPerSec && msg.elapsedMs
+                                        ? " · "
+                                        : ""}
+                                      {msg.elapsedMs
+                                        ? `${(msg.elapsedMs / 1000).toFixed(1)}s`
+                                        : ""}
+                                      )
                                     </span>
                                   )}
                                 </>
@@ -1314,37 +1692,64 @@ export function App() {
                     </div>
                   )}
                   {attachPickerOpen && (
-                    <div className="max-h-36 overflow-y-auto rounded-lg border border-subtle bg-canvas p-1.5 font-mono text-[11px]">
-                      {workspaceFiles
-                        .filter((f) => !f.isDir)
-                        .slice(0, 40)
-                        .map((f) => {
-                          const picked = attachedFiles.includes(f.relPath);
-                          return (
-                            <button
-                              key={f.relPath}
-                              type="button"
-                              disabled={!picked && attachedFiles.length >= 6}
-                              onClick={() =>
-                                setAttachedFiles((prev) =>
+                    <div className="space-y-1.5 rounded-lg border border-subtle bg-canvas p-1.5 font-mono text-[11px]">
+                      <div className="flex items-center gap-2 border-b border-subtle pb-1.5">
+                        <input
+                          type="text"
+                          value={attachSearch}
+                          onChange={(e) => setAttachSearch(e.target.value)}
+                          placeholder={
+                            lang === "tr"
+                              ? "Dosya ara (derinlik 6, 500 dosyaya kadar)..."
+                              : "Filter workspace files (depth 6, up to 500 files)..."
+                          }
+                          className="min-w-0 flex-1 bg-transparent px-1 text-[11px] text-ink-primary placeholder:text-ink-muted focus:outline-none"
+                        />
+                        <span className="shrink-0 text-[10px] text-ink-muted">
+                          {filteredAttachableFiles.length}
+                        </span>
+                      </div>
+                      <div className="max-h-36 overflow-y-auto">
+                        {filteredAttachableFiles.length === 0 ? (
+                          <div className="px-2 py-2 text-[10.5px] text-ink-muted">
+                            {workspacePath
+                              ? lang === "tr"
+                                ? "Eşleşen dosya yok."
+                                : "No matching files."
+                              : lang === "tr"
+                                ? "Dosya eklemek için önce klasör seçin (⌘O)."
+                                : "Select a workspace folder first (⌘O)."}
+                          </div>
+                        ) : (
+                          filteredAttachableFiles.map((f) => {
+                            const picked = attachedFiles.includes(f.relPath);
+                            return (
+                              <button
+                                key={f.relPath}
+                                type="button"
+                                disabled={!picked && attachedFiles.length >= 6}
+                                onClick={() =>
+                                  setAttachedFiles((prev) =>
+                                    picked
+                                      ? prev.filter((x) => x !== f.relPath)
+                                      : [...prev, f.relPath]
+                                  )
+                                }
+                                className={`flex w-full items-center justify-between rounded px-2 py-1 text-left ${
                                   picked
-                                    ? prev.filter((x) => x !== f.relPath)
-                                    : [...prev, f.relPath]
-                                )
-                              }
-                              className={`flex w-full items-center justify-between rounded px-2 py-1 text-left ${
-                                picked
-                                  ? "bg-lane-think/15 text-lane-think"
-                                  : "text-ink-secondary hover:bg-elevated"
-                              }`}
-                            >
-                              <span className="truncate">{f.relPath}</span>
-                              <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
-                                {picked ? "✓" : "+"}
-                              </span>
-                            </button>
-                          );
-                        })}
+                                    ? "bg-lane-think/15 text-lane-think"
+                                    : "text-ink-secondary hover:bg-elevated"
+                                }`}
+                              >
+                                <span className="truncate">{f.relPath}</span>
+                                <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
+                                  {picked ? "✓" : "+"}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1403,6 +1808,8 @@ export function App() {
                     onMaxTurnsChange={setMaxTurns}
                     autoBuildCheckConfirmed={autoBuildCheckConfirmed}
                     onAutoBuildCheckChange={setAutoBuildCheckConfirmed}
+                    contextWindow={contextWindow}
+                    onContextWindowChange={setContextWindow}
                   />
 
                   <button
@@ -1421,6 +1828,19 @@ export function App() {
                   >
                     + @file{attachedFiles.length > 0 ? ` (${attachedFiles.length})` : ""}
                   </button>
+
+                  {projectRulesFile && (
+                    <span
+                      className="inline-flex h-7 items-center rounded-lg border border-lane-build/40 bg-lane-build/10 px-2 font-mono text-[10.5px] text-lane-build"
+                      title={
+                        lang === "tr"
+                          ? `${projectRulesFile} otomatik olarak ajan bağlamına ekleniyor`
+                          : `Auto-loaded project rules from ${projectRulesFile}`
+                      }
+                    >
+                      Rules: {projectRulesFile}
+                    </span>
+                  )}
                 </div>
 
                 {activeRunId ? (
@@ -1522,6 +1942,26 @@ export function App() {
         activeId={activeProfession.id}
         onClose={() => setProfModalOpen(false)}
         onSelect={handleSelectProfession}
+      />
+
+      {/* Cmd+O Workspace Switcher Modal */}
+      <WorkspaceHub
+        lang={lang}
+        mode="modal"
+        open={workspaceModalOpen}
+        activeWorkspace={workspacePath}
+        recentWorkspaces={recentWorkspaces}
+        onPickFolder={handlePickFolder}
+        onSelectRecent={(ws) => refreshSystem(ws)}
+        onClose={() => setWorkspaceModalOpen(false)}
+      />
+
+      {/* Cmd+K Universal Command Palette */}
+      <CommandPalette
+        lang={lang}
+        open={paletteOpen}
+        commands={paletteCommands}
+        onClose={() => setPaletteOpen(false)}
       />
     </div>
   );

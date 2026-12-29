@@ -21,6 +21,8 @@ interface ModelPickerPopoverProps {
   onMaxTurnsChange: (turns: number) => void;
   autoBuildCheckConfirmed: boolean;
   onAutoBuildCheckChange: (confirmed: boolean) => void;
+  contextWindow: number | null;
+  onContextWindowChange: (ctx: number | null) => void;
 }
 
 export function ModelPickerPopover({
@@ -38,6 +40,8 @@ export function ModelPickerPopover({
   onMaxTurnsChange,
   autoBuildCheckConfirmed,
   onAutoBuildCheckChange,
+  contextWindow,
+  onContextWindowChange,
 }: ModelPickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [showStages, setShowStages] = useState(false);
@@ -101,6 +105,11 @@ export function ModelPickerPopover({
         title={isTr ? "Model, aşama rotası ve otonom mod" : "Model, stage routing & autonomous mode"}
       >
         <span className="max-w-[140px] truncate">{activeButtonLabel}</span>
+        {contextWindow && (
+          <span className="rounded bg-elevated px-1 text-[9.5px] text-lane-think">
+            {Math.round(contextWindow / 1024)}K
+          </span>
+        )}
         {executionMode === "workspace_autonomous" && (
           <span className="rounded bg-lane-plan/20 px-1 text-[9.5px] font-semibold">
             {isTr ? "OTO" : "AUTO"}
@@ -303,6 +312,48 @@ export function ModelPickerPopover({
                 {isTr
                   ? "Harici CLI aracı yetkilendirilmiş klasörde doğrudan dosya düzenleyebilir (ön-diff / SHA-256 yedeğini atlar) ve bulut API kullanabilir."
                   : "External CLI runs directly in the authorized workspace with user OS privileges (may edit files outside pre-apply Diff/SHA-256 checkpoints) and may send data to cloud APIs."}
+              </div>
+            )}
+          </div>
+
+          {/* Ollama Context Window (num_ctx) */}
+          <div className="mt-2.5 border-t border-subtle pt-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-ink-secondary">
+                {isTr ? "Bağlam Penceresi (num_ctx)" : "Ollama Context (num_ctx)"}
+              </span>
+              <span className="font-mono text-[10px] text-ink-muted">
+                {contextWindow ? `${contextWindow} tok` : isTr ? "Varsayılan" : "Default"}
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-1 font-mono text-[10.5px]">
+              {(
+                [
+                  { label: isTr ? "Oto" : "Auto", val: null },
+                  { label: "8K", val: 8192 },
+                  { label: "16K", val: 16384 },
+                  { label: "32K", val: 32768 },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => onContextWindowChange(opt.val)}
+                  className={`rounded-md border py-1 font-medium transition-colors ${
+                    contextWindow === opt.val
+                      ? "border-lane-think bg-lane-think/15 text-lane-think"
+                      : "border-subtle bg-canvas text-ink-secondary hover:border-strong"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {contextWindow && contextWindow >= 16384 && (
+              <div className="text-[10px] text-ink-muted">
+                {isTr
+                  ? "Büyük num_ctx KV-cache RAM kullanımını artırır."
+                  : "Larger num_ctx increases Apple Silicon KV-cache RAM."}
               </div>
             )}
           </div>
