@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -17,6 +18,25 @@ pub enum RunStrategy {
     Fast,
     DeepSwarm,
     Vibecoder,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Approved,
+    WorkspaceAutonomous,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageModelConfig {
+    #[serde(default)]
+    pub planner: Option<String>,
+    #[serde(default)]
+    pub critic: Option<String>,
+    #[serde(default)]
+    pub builder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +85,18 @@ pub struct RunRequest {
     pub voice_enabled: bool,
     pub workspace_path: Option<String>,
     pub history: Vec<ChatHistoryItem>,
+    #[serde(default)]
+    pub stage_models: StageModelConfig,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    #[serde(default)]
+    pub attached_files: Vec<String>,
+    #[serde(default)]
+    pub max_turns: Option<u8>,
+    #[serde(default)]
+    pub auto_build_check_confirmed: bool,
+    #[serde(default)]
+    pub enabled_mcp_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +124,78 @@ pub struct VibecoderArtifact {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchApplyItem {
+    pub rel_path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffPreview {
+    pub rel_path: String,
+    pub existed_before: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub truncated: bool,
+    pub unified_diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEnvironment {
+    pub kind: String, // "unity" | "rust" | "node" | "generic"
+    pub unity_version: Option<String>,
+    pub installed_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub auto_approved_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    #[serde(default)]
+    pub read_only_hint: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerStatus {
+    pub id: String,
+    pub name: String,
+    pub status: String, // "CONNECTED" | "DISCONNECTED" | "ERROR"
+    pub tools: Vec<McpToolInfo>,
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolCallResult {
+    pub server_id: String,
+    pub tool_name: String,
+    pub is_error: bool,
+    pub output: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
     RunStarted {
@@ -109,6 +213,13 @@ pub enum EngineEvent {
         ts: String,
         text: String,
     },
+    AgentHandoff {
+        run_id: String,
+        from_lane: Lane,
+        to_lane: Lane,
+        turn: u8,
+        summary: String,
+    },
     ChatDelta {
         run_id: String,
         delta: String,
@@ -116,6 +227,26 @@ pub enum EngineEvent {
     ArtifactReady {
         run_id: String,
         artifact: VibecoderArtifact,
+    },
+    BatchApplied {
+        run_id: String,
+        batch_id: String,
+        files: Vec<String>,
+    },
+    McpToolProposed {
+        run_id: String,
+        call_id: String,
+        server_id: String,
+        tool_name: String,
+        arguments_json: String,
+    },
+    McpToolResult {
+        run_id: String,
+        call_id: String,
+        server_id: String,
+        tool_name: String,
+        is_error: bool,
+        output: String,
     },
     VoiceSpoken {
         run_id: String,
@@ -160,5 +291,7 @@ pub struct CheckpointRecord {
     pub existed_before: bool,
     #[serde(default)]
     pub backup_sha256: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
     pub label: String,
 }

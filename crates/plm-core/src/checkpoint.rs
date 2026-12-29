@@ -517,6 +517,7 @@ pub fn apply_file_with_checkpoint_in(
         workspace_path: canonical_root.to_string_lossy().to_string(),
         existed_before,
         backup_sha256,
+        batch_id: None,
         label: label.to_string(),
     };
 
