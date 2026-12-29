@@ -30,10 +30,11 @@ interface BrainDrawerProps {
   selectedArtifact: VibecoderArtifact | null;
   onSelectArtifact: (a: VibecoderArtifact) => void;
   workspacePath: string;
-  onWorkspacePathChange: (path: string) => void;
+  onApplyWorkspacePath: (path: string) => Promise<void>;
   onPickWorkspaceFolder: () => Promise<void>;
   workspaceFiles: WorkspaceFileEntry[];
   onRefreshFiles: () => void;
+  batchArtifacts: VibecoderArtifact[];
   checkpoints: CheckpointRecord[];
   onApplyArtifact: (relPath: string, content: string, label: string) => Promise<void>;
   onApplyBatch: (items: BatchApplyItem[], label: string) => Promise<void>;
@@ -69,10 +70,12 @@ interface BrainDrawerProps {
 const PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`;
 
 export function injectPreviewSandboxCsp(html: string): string {
-  if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head([^>]*)>/i, `<head$1>${PREVIEW_CSP_META}`);
+  // Strip HTML comments before locating <head> so `<!-- <head> -->` cannot neutralize CSP injection.
+  const withoutComments = html.replace(/<!--[\s\S]*?-->/g, "");
+  if (/<head[^>]*>/i.test(withoutComments)) {
+    return withoutComments.replace(/<head([^>]*)>/i, `<head$1>${PREVIEW_CSP_META}`);
   }
-  return `<!doctype html><html><head>${PREVIEW_CSP_META}</head><body>${html}</body></html>`;
+  return `<!doctype html><html><head>${PREVIEW_CSP_META}</head><body>${withoutComments}</body></html>`;
 }
 
 export function BrainDrawer({
@@ -87,10 +90,11 @@ export function BrainDrawer({
   selectedArtifact,
   onSelectArtifact,
   workspacePath,
-  onWorkspacePathChange,
+  onApplyWorkspacePath,
   onPickWorkspaceFolder,
   workspaceFiles,
   onRefreshFiles,
+  batchArtifacts,
   checkpoints,
   onApplyArtifact,
   onApplyBatch,
@@ -124,6 +128,7 @@ export function BrainDrawer({
   const [lastArtifactId, setLastArtifactId] = useState<string | null>(null);
   const [confirmVerifyOpen, setConfirmVerifyOpen] = useState<boolean>(false);
   const [lastWorkspacePath, setLastWorkspacePath] = useState<string>(workspacePath);
+  const [workspaceDraft, setWorkspaceDraft] = useState<string>(workspacePath);
   const [codeViewMode, setCodeViewMode] = useState<"diff" | "raw">("diff");
   const [diffPreview, setDiffPreview] = useState<FileDiffPreview | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
@@ -135,6 +140,7 @@ export function BrainDrawer({
   }
   if (workspacePath !== lastWorkspacePath) {
     setLastWorkspacePath(workspacePath);
+    setWorkspaceDraft(workspacePath);
     setConfirmVerifyOpen(false);
   }
 
@@ -174,9 +180,16 @@ export function BrainDrawer({
         ? "dotnet build --nologo"
         : "cargo check --workspace / npm run build";
 
-  const batchableArtifacts: BatchApplyItem[] = artifacts
-    .filter((a) => Boolean(a.filePath))
-    .map((a) => ({ relPath: a.filePath as string, content: a.content }));
+  // Scope Apply All strictly to the currently inspected message, deduped by filePath (latest wins).
+  const dedupBatchMap = new Map<string, string>();
+  for (const a of batchArtifacts) {
+    if (a.filePath) {
+      dedupBatchMap.set(a.filePath, a.content);
+    }
+  }
+  const batchableArtifacts: BatchApplyItem[] = Array.from(
+    dedupBatchMap.entries()
+  ).map(([relPath, content]) => ({ relPath, content }));
 
   // Group checkpoints by batchId for 1-click full multi-file rollback.
   const batchIds = Array.from(
@@ -644,8 +657,13 @@ export function BrainDrawer({
               <div className="flex shrink-0 items-center gap-1.5 border-b border-subtle bg-canvas p-2.5">
                 <input
                   type="text"
-                  value={workspacePath}
-                  onChange={(e) => onWorkspacePathChange(e.target.value)}
+                  value={workspaceDraft}
+                  onChange={(e) => setWorkspaceDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      void onApplyWorkspacePath(workspaceDraft);
+                    }
+                  }}
                   className="min-w-0 flex-1 rounded-md border border-subtle bg-input px-2 py-1.5 font-mono text-[11px] text-ink-primary focus:border-lane-plan focus:outline-none"
                 />
                 <button
@@ -658,10 +676,20 @@ export function BrainDrawer({
                 </button>
                 <button
                   type="button"
-                  onClick={onRefreshFiles}
+                  onClick={() => {
+                    if (workspaceDraft.trim() && workspaceDraft !== workspacePath) {
+                      void onApplyWorkspacePath(workspaceDraft);
+                    } else {
+                      onRefreshFiles();
+                    }
+                  }}
                   className="shrink-0 rounded-md border border-subtle bg-elevated px-2 py-1.5 text-[11px] text-ink-primary hover:border-strong"
                 >
-                  {t.rescan}
+                  {workspaceDraft !== workspacePath
+                    ? isTr
+                      ? "Yetkilendir"
+                      : "Authorize"
+                    : t.rescan}
                 </button>
                 <button
                   type="button"
@@ -834,13 +862,28 @@ export function BrainDrawer({
                         {cp.label}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void onUndoCheckpoint(cp.id)}
-                      className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/20"
-                    >
-                      {t.undoBtn}
-                    </button>
+                    {cp.batchId ? (
+                      <button
+                        type="button"
+                        onClick={() => void onUndoBatch(cp.batchId!)}
+                        className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[10.5px] font-semibold text-lane-plan hover:bg-lane-plan/20"
+                        title={
+                          isTr
+                            ? "Grup bütünlüğü için toplu geri alma kullanılır"
+                            : "Grouped checkpoint — rolls back the full batch atomically"
+                        }
+                      >
+                        {isTr ? "Grubu Al" : "Undo Batch"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void onUndoCheckpoint(cp.id)}
+                        className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/20"
+                      >
+                        {t.undoBtn}
+                      </button>
+                    )}
                   </div>
                 ))
               )}

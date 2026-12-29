@@ -534,6 +534,7 @@ async fn maybe_execute_mcp_tool<FEmit>(
     run_id: &str,
     lane: Lane,
     response_text: &str,
+    enabled_mcp_servers: &[String],
     calls_used: &mut usize,
     mcp: &Arc<McpManager>,
     approvals: &Arc<McpApprovalHub>,
@@ -546,6 +547,12 @@ where
     let Some((server_id, tool_name, args)) = parse_mcp_tool_request(response_text) else {
         return Ok(None);
     };
+    // Fail closed: reject any MCP server not explicitly enabled by the user for this run!
+    if !enabled_mcp_servers.iter().any(|id| id == &server_id) {
+        return Ok(Some(format!(
+            "[MCP BLOCKED: server '{server_id}' is not enabled for this run. Continue without calling it.]"
+        )));
+    }
     if *calls_used >= MAX_MCP_CALLS_PER_RUN {
         return Ok(Some(format!(
             "[MCP LIMIT REACHED: maximum {MAX_MCP_CALLS_PER_RUN} tool calls per run. Proceed without calling more tools.]"
@@ -554,12 +561,10 @@ where
     *calls_used += 1;
 
     let call_id = format!("mcp-{}", &Uuid::new_v4().to_string()[..8]);
+    // Read single source of truth from persisted config; fail closed if absent.
     let saved_servers = load_mcp_servers();
     let persisted_cfg = saved_servers.into_iter().find(|s| s.id == server_id);
-    let live_cfg = mcp.connected_config(&server_id).await;
-    let effective_cfg = persisted_cfg.or(live_cfg);
-
-    let auto_ok = effective_cfg
+    let auto_ok = persisted_cfg
         .as_ref()
         .is_some_and(|c| is_tool_auto_approved(c, &tool_name));
 
@@ -1027,7 +1032,8 @@ where
     ];
 
     let mut plan_content = String::new();
-    for _ in 0..3 {
+    let mut plan_used_mcp = false;
+    for hop in 0..3 {
         let plan_out = stream_chat(
             &planner_model,
             plan_msgs.clone(),
@@ -1046,31 +1052,54 @@ where
             return Ok(String::new());
         }
         plan_content = plan_out.content;
-        if let Some(tool_feedback) = maybe_execute_mcp_tool(
-            &req.run_id,
-            Lane::Plan,
-            &plan_content,
-            &mut mcp_calls_used,
-            &mcp,
-            &approvals,
-            &cancel,
-            &emit,
-        )
-        .await?
-        {
-            plan_msgs.push(OllamaMessage {
-                role: "assistant".to_string(),
-                content: plan_content.clone(),
-            });
-            plan_msgs.push(OllamaMessage {
-                role: "user".to_string(),
-                content: format!(
-                    "{tool_feedback}\n\nNow produce the concise 4-bullet implementation plan."
-                ),
-            });
-        } else {
-            break;
+        if hop < 2 {
+            if let Some(tool_feedback) = maybe_execute_mcp_tool(
+                &req.run_id,
+                Lane::Plan,
+                &plan_content,
+                &req.enabled_mcp_servers,
+                &mut mcp_calls_used,
+                &mcp,
+                &approvals,
+                &cancel,
+                &emit,
+            )
+            .await?
+            {
+                plan_used_mcp = true;
+                plan_msgs.push(OllamaMessage {
+                    role: "assistant".to_string(),
+                    content: plan_content.clone(),
+                });
+                let final_note = if hop == 1 {
+                    "Do NOT emit any more mcp_tool blocks. Now output ONLY the concise 4-bullet implementation plan."
+                } else {
+                    "Now produce the concise 4-bullet implementation plan."
+                };
+                plan_msgs.push(OllamaMessage {
+                    role: "user".to_string(),
+                    content: format!("{tool_feedback}\n\n{final_note}"),
+                });
+                continue;
+            }
         }
+        break;
+    }
+    if plan_used_mcp && parse_mcp_tool_request(&plan_content).is_some() {
+        plan_msgs[0].content = format!(
+            "You are a concise background Planner Agent for role '{}'. Output ONLY 4 crisp bullet points: goal, exact file paths, key risks, and output format. Do NOT output mcp_tool blocks. {}",
+            req.profession_name, lang_directive
+        );
+        let synth = stream_chat(
+            &planner_model,
+            plan_msgs,
+            false,
+            cancel.clone(),
+            |_| {},
+            |_| {},
+        )
+        .await?;
+        plan_content = synth.content;
     }
 
     let plan_ms = t_plan.elapsed().as_millis() as u64;
@@ -1345,11 +1374,17 @@ where
             });
 
             // Allow up to 2 mid-run MCP calls per Builder turn within the global 6-call cap.
+            // Buffer when MCP tools are exposed so raw ```mcp_tool JSON never leaks into chat.
+            let mcp_exposed = !mcp_tools_prompt.is_empty();
             let mut turn_content = String::new();
+            let mut streamed_live = false;
             for mcp_hop in 0..3 {
                 let emit_b = emit.clone();
                 let run_id_b = req.run_id.clone();
-                let stream_to_chat = turn == 1 && mcp_hop == 0;
+                let stream_to_chat = turn == 1 && mcp_hop == 0 && !mcp_exposed;
+                if stream_to_chat {
+                    streamed_live = true;
+                }
                 let out = stream_chat(
                     &builder_model,
                     build_msgs.clone(),
@@ -1373,39 +1408,70 @@ where
                 }
                 turn_content = out.content;
 
-                if let Some(tool_feedback) = maybe_execute_mcp_tool(
-                    &req.run_id,
-                    Lane::Build,
-                    &turn_content,
-                    &mut mcp_calls_used,
-                    &mcp,
-                    &approvals,
-                    &cancel,
-                    &emit,
-                )
-                .await?
-                {
-                    build_msgs.push(OllamaMessage {
-                        role: "assistant".to_string(),
-                        content: turn_content.clone(),
-                    });
-                    build_msgs.push(OllamaMessage {
-                        role: "user".to_string(),
-                        content: format!(
-                            "{tool_feedback}\n\nNow produce the complete updated response using this tool output."
-                        ),
-                    });
-                } else {
-                    if !stream_to_chat && !turn_content.is_empty() {
-                        emit(EngineEvent::ChatDelta {
-                            run_id: req.run_id.clone(),
-                            delta: format!(
-                                "\n\n---\n### Refinement (Turn {turn})\n\n{turn_content}"
-                            ),
+                if mcp_hop < 2 {
+                    if let Some(tool_feedback) = maybe_execute_mcp_tool(
+                        &req.run_id,
+                        Lane::Build,
+                        &turn_content,
+                        &req.enabled_mcp_servers,
+                        &mut mcp_calls_used,
+                        &mcp,
+                        &approvals,
+                        &cancel,
+                        &emit,
+                    )
+                    .await?
+                    {
+                        build_msgs.push(OllamaMessage {
+                            role: "assistant".to_string(),
+                            content: turn_content.clone(),
                         });
+                        let final_note = if mcp_hop == 1 {
+                            "Do NOT emit any more mcp_tool blocks. Produce the complete final response now."
+                        } else {
+                            "Now produce the complete updated response using this tool output."
+                        };
+                        build_msgs.push(OllamaMessage {
+                            role: "user".to_string(),
+                            content: format!("{tool_feedback}\n\n{final_note}"),
+                        });
+                        continue;
                     }
-                    break;
                 }
+                break;
+            }
+
+            if !cancel.is_cancelled() && parse_mcp_tool_request(&turn_content).is_some() {
+                // Final synthesis without MCP tool prompt so raw JSON never becomes final answer.
+                build_msgs[0].content = format!(
+                    "{} Role: {}. {} {} Do NOT output mcp_tool blocks.",
+                    req.profession_role_prompt,
+                    req.profession_name,
+                    vibecoder_extra,
+                    lang_directive
+                );
+                let synth = stream_chat(
+                    &builder_model,
+                    build_msgs,
+                    false,
+                    cancel.clone(),
+                    |_| {},
+                    |_| {},
+                )
+                .await?;
+                turn_content = synth.content;
+            }
+
+            if !streamed_live && !turn_content.is_empty() {
+                let prefix = if turn == 1 {
+                    String::new()
+                } else {
+                    format!("\n\n---\n### Refinement (Turn {turn})\n\n")
+                };
+                emit(EngineEvent::ChatDelta {
+                    run_id: req.run_id.clone(),
+                    delta: format!("{prefix}{turn_content}"),
+                });
             }
 
             final_content = turn_content;

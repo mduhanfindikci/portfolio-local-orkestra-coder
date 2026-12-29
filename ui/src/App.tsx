@@ -136,6 +136,8 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
   const [verifying, setVerifying] = useState<boolean>(false);
+  const sessionsLoadedRef = useRef<boolean>(false);
+  const lastAuthWorkspaceRef = useRef<string>("");
 
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -175,7 +177,17 @@ export function App() {
         setWorkspacePath(resolvedWs);
         await setWorkspace(resolvedWs).catch(() => {});
       }
+      if (
+        resolvedWs &&
+        lastAuthWorkspaceRef.current &&
+        resolvedWs !== lastAuthWorkspaceRef.current
+      ) {
+        // Security: switching workspaces MUST clear build-script auto-opt-in & file attachments!
+        setAutoBuildCheckConfirmed(false);
+        setAttachedFiles([]);
+      }
       if (resolvedWs) {
+        lastAuthWorkspaceRef.current = resolvedWs;
         const files = await listWorkspaceFiles(resolvedWs).catch(() => []);
         setWorkspaceFiles(files);
         const env = await detectProjectEnv(resolvedWs).catch(() => null);
@@ -207,11 +219,15 @@ export function App() {
           setActiveSessionId(parsed[0].id);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        sessionsLoadedRef.current = true;
+      });
   }, [refreshSystem]);
 
-  // Save sessions cleanly whenever updated (debounced)
+  // Save sessions cleanly whenever updated (debounced, strictly gated on initial load)
   useEffect(() => {
+    if (!sessionsLoadedRef.current) return;
     const timer = window.setTimeout(() => {
       const compact = sessions.slice(0, 20).map((s) => ({
         ...s,
@@ -310,10 +326,13 @@ export function App() {
               }
 
               if (ev.type === "batch_applied") {
+                const merged = Array.from(
+                  new Set([...(msg.batchFiles ?? []), ...ev.files])
+                );
                 return {
                   ...msg,
                   batchId: ev.batch_id,
-                  batchFiles: ev.files,
+                  batchFiles: merged,
                 };
               }
 
@@ -572,8 +591,11 @@ export function App() {
   const handleApplyBatch = async (items: BatchApplyItem[], label: string) => {
     try {
       const [batchId, recs] = await applyBatchFiles(workspacePath, items, label);
-      setCheckpoints((prev) => [...recs.reverse(), ...prev]);
-      const files = await listWorkspaceFiles(workspacePath).catch(() => []);
+      const [freshCps, files] = await Promise.all([
+        listCheckpoints().catch(() => recs),
+        listWorkspaceFiles(workspacePath).catch(() => []),
+      ]);
+      setCheckpoints(freshCps);
       setWorkspaceFiles(files);
       setToast(`${batchId}: ${recs.length} file(s) saved with SHA-256 backup`);
       setTimeout(() => setToast(null), 3500);
@@ -586,9 +608,22 @@ export function App() {
   const handleUndoBatch = async (batchId: string) => {
     try {
       const restored = await undoBatch(batchId);
-      setCheckpoints((prev) => prev.filter((c) => c.batchId !== batchId));
-      const files = await listWorkspaceFiles(workspacePath).catch(() => []);
+      const [freshCps, files] = await Promise.all([
+        listCheckpoints().catch(() => []),
+        listWorkspaceFiles(workspacePath).catch(() => []),
+      ]);
+      setCheckpoints(freshCps);
       setWorkspaceFiles(files);
+      setSessions((prev) =>
+        prev.map((s) => ({
+          ...s,
+          messages: s.messages.map((m) =>
+            m.batchId === batchId
+              ? { ...m, batchId: null, batchFiles: undefined }
+              : m
+          ),
+        }))
+      );
       setToast(`Rolled back batch ${batchId} (${restored.length} file(s))`);
       setTimeout(() => setToast(null), 3500);
     } catch (err) {
@@ -638,8 +673,11 @@ export function App() {
   ) => {
     try {
       const cp = await applyVibecodeFile(workspacePath, relPath, content, label);
-      setCheckpoints((prev) => [cp, ...prev]);
-      const files = await listWorkspaceFiles(workspacePath).catch(() => []);
+      const [freshCps, files] = await Promise.all([
+        listCheckpoints().catch(() => [cp]),
+        listWorkspaceFiles(workspacePath).catch(() => []),
+      ]);
+      setCheckpoints(freshCps);
       setWorkspaceFiles(files);
       setToast(`${t.appliedToast}: ${relPath} (${cp.id})`);
       setTimeout(() => setToast(null), 3200);
@@ -1423,10 +1461,11 @@ export function App() {
           selectedArtifact={selectedArtifact}
           onSelectArtifact={setSelectedArtifact}
           workspacePath={workspacePath}
-          onWorkspacePathChange={setWorkspacePath}
+          onApplyWorkspacePath={(p) => refreshSystem(p)}
           onPickWorkspaceFolder={handlePickFolder}
           workspaceFiles={workspaceFiles}
           onRefreshFiles={() => refreshSystem(workspacePath)}
+          batchArtifacts={inspectedMessage?.artifacts ?? []}
           checkpoints={checkpoints}
           onApplyArtifact={handleApplyFile}
           onApplyBatch={handleApplyBatch}

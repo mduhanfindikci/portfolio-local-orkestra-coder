@@ -241,7 +241,6 @@ pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapsh
         claude,
         gemini,
         codex,
-        aider,
         memory_gb,
     ) = tokio::join!(
         probe_ollama(),
@@ -277,19 +276,11 @@ pub async fn discover_system(workspace_override: Option<String>) -> SystemSnapsh
             true,
             &path_env
         ),
-        probe_cli(
-            "cli:aider",
-            "Aider (CLI)",
-            "aider",
-            "CLI pair coder (provider-dependent)",
-            true,
-            &path_env
-        ),
         detect_memory_gb()
     );
 
     let mut runtimes = ollama_runtimes;
-    runtimes.extend([opencode, claude, gemini, codex, aider]);
+    runtimes.extend([opencode, claude, gemini, codex]);
 
     #[cfg(target_os = "macos")]
     runtimes.push(RuntimeInfo {

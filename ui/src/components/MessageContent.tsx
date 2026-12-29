@@ -148,10 +148,12 @@ export function MessageContent({
           );
         }
 
+        const isMcpToolBlock = seg.lang === "mcp_tool";
         const isPreviewable =
-          seg.lang === "html" ||
-          seg.code.includes("<!DOCTYPE html") ||
-          (seg.code.includes("<html") && seg.code.includes("</html>"));
+          !isMcpToolBlock &&
+          (seg.lang === "html" ||
+            seg.code.includes("<!DOCTYPE html") ||
+            (seg.code.includes("<html") && seg.code.includes("</html>")));
 
         return (
           <div
@@ -160,7 +162,9 @@ export function MessageContent({
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle bg-surface px-3.5 py-2 text-[11.5px]">
               <div className="flex items-center gap-2 font-mono text-ink-secondary">
-                <span className="text-lane-build">{seg.lang}</span>
+                <span className={isMcpToolBlock ? "text-lane-think" : "text-lane-build"}>
+                  {isMcpToolBlock ? "mcp_tool (read-only trace)" : seg.lang}
+                </span>
                 {seg.filePath && (
                   <>
                     <span className="text-subtle">/</span>
@@ -189,13 +193,15 @@ export function MessageContent({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => onApplyCode(seg.code, seg.lang, seg.filePath)}
-                  className="rounded-md border border-subtle bg-elevated px-2.5 py-1 text-[11px] font-medium text-lane-plan hover:border-lane-plan"
-                >
-                  {t.saveToDisk}
-                </button>
+                {!isMcpToolBlock && (
+                  <button
+                    type="button"
+                    onClick={() => onApplyCode(seg.code, seg.lang, seg.filePath)}
+                    className="rounded-md border border-subtle bg-elevated px-2.5 py-1 text-[11px] font-medium text-lane-plan hover:border-lane-plan"
+                  >
+                    {t.saveToDisk}
+                  </button>
+                )}
 
                 <button
                   type="button"

@@ -1,5 +1,6 @@
 use crate::types::{BatchApplyItem, CheckpointRecord, FileDiffPreview, WorkspaceFileEntry};
 use chrono::Utc;
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -223,7 +224,7 @@ pub fn safe_join_canonical(canonical_root: &Path, rel_path: &str) -> Result<Path
         match comp {
             Component::Normal(part) => {
                 let s = part.to_string_lossy();
-                if s == ".git" {
+                if s.eq_ignore_ascii_case(".git") {
                     return Err("Modifying .git internals is not allowed.".to_string());
                 }
                 clean_components.push(part.to_os_string());
@@ -526,15 +527,19 @@ pub fn apply_file_with_checkpoint_in(
 
     let mut records = list_checkpoints_in(data_dir);
     records.insert(0, record.clone());
+    let mut evicted_ids: Vec<String> = Vec::new();
     if records.len() > MAX_CHECKPOINTS {
         for evicted in records.drain(MAX_CHECKPOINTS..) {
-            let old_bak = cp_dir.join(format!("{}.bak", evicted.id));
-            let _ = fs::remove_file(old_bak);
+            evicted_ids.push(evicted.id);
         }
     }
 
-    // Persist index atomically; surface errors clearly rather than swallowing them.
+    // Persist index atomically BEFORE unlinking evicted backups so disk failure never orphans state.
     save_index_in(data_dir, &records)?;
+    for old_id in evicted_ids {
+        let old_bak = cp_dir.join(format!("{old_id}.bak"));
+        let _ = fs::remove_file(old_bak);
+    }
 
     Ok(record)
 }
@@ -825,7 +830,8 @@ pub fn apply_batch_with_checkpoints_in(
     let canonical_root = validate_workspace_root(workspace)?;
     let cp_dir = checkpoints_dir_in(data_dir)?;
 
-    // Phase 1: Validate EVERY item before touching disk.
+    // Phase 1: Validate EVERY item and reject duplicate normalized paths before touching disk.
+    let mut seen_targets: HashSet<PathBuf> = HashSet::with_capacity(items.len());
     for item in items {
         if item.content.len() > MAX_WRITE_BYTES {
             return Err(format!(
@@ -835,6 +841,12 @@ pub fn apply_batch_with_checkpoints_in(
             ));
         }
         let target = safe_join_canonical(&canonical_root, &item.rel_path)?;
+        if !seen_targets.insert(target.clone()) {
+            return Err(format!(
+                "Duplicate target path in batch: '{}'.",
+                item.rel_path
+            ));
+        }
         if let Ok(meta) = fs::symlink_metadata(&target) {
             if meta.file_type().is_symlink() {
                 return Err(format!("Refusing to overwrite symlink: {}", item.rel_path));
@@ -846,6 +858,19 @@ pub fn apply_batch_with_checkpoints_in(
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("batch-{}", &Uuid::new_v4().to_string()[..8]));
+
+    let existing_records = list_checkpoints_in(data_dir);
+    let existing_in_batch = existing_records
+        .iter()
+        .filter(|r| r.batch_id.as_deref() == Some(batch_id.as_str()))
+        .count();
+    if existing_in_batch + items.len() > MAX_CHECKPOINTS {
+        return Err(format!(
+            "Batch '{}' would exceed checkpoint capacity ({} > {MAX_CHECKPOINTS}); refusing to split rollback integrity.",
+            batch_id,
+            existing_in_batch + items.len()
+        ));
+    }
 
     let mut applied: Vec<(CheckpointRecord, PathBuf, PathBuf)> = Vec::with_capacity(items.len());
 
@@ -915,7 +940,7 @@ pub fn apply_batch_with_checkpoints_in(
         applied.push((rec, target, backup_file));
     }
 
-    let mut records = list_checkpoints_in(data_dir);
+    let mut records = existing_records;
     let mut created_records = Vec::with_capacity(applied.len());
     // Insert in application order at front so newest entry sits at index 0 for reverse undo.
     for (rec, _, _) in &applied {
@@ -923,16 +948,38 @@ pub fn apply_batch_with_checkpoints_in(
         created_records.push(rec.clone());
     }
 
-    if records.len() > MAX_CHECKPOINTS {
-        for evicted in records.drain(MAX_CHECKPOINTS..) {
-            let old_bak = cp_dir.join(format!("{}.bak", evicted.id));
-            let _ = fs::remove_file(old_bak);
+    // Evict oldest records ONLY outside the active batch (evicting whole older batches cleanly).
+    let mut evicted_ids: Vec<String> = Vec::new();
+    while records.len() > MAX_CHECKPOINTS {
+        let Some(pos) = records
+            .iter()
+            .rposition(|r| r.batch_id.as_deref() != Some(batch_id.as_str()))
+        else {
+            break;
+        };
+        let victim = records.remove(pos);
+        evicted_ids.push(victim.id);
+        if let Some(old_bid) = victim.batch_id {
+            let mut i = 0;
+            while i < records.len() {
+                if records[i].batch_id.as_deref() == Some(old_bid.as_str()) {
+                    evicted_ids.push(records.remove(i).id);
+                } else {
+                    i += 1;
+                }
+            }
         }
     }
 
     if let Err(e) = save_index_in(data_dir, &records) {
         rollback_in_flight(&applied);
         return Err(e);
+    }
+
+    // Unlink evicted backups strictly AFTER index persistence succeeds.
+    for old_id in evicted_ids {
+        let old_bak = cp_dir.join(format!("{old_id}.bak"));
+        let _ = fs::remove_file(old_bak);
     }
 
     Ok((batch_id, created_records))
@@ -1000,27 +1047,48 @@ pub fn undo_batch_checkpoints_in(data_dir: &Path, batch_id: &str) -> Result<Vec<
         verified_steps.push((rec.clone(), target, prev_bytes, backup_file));
     }
 
-    // Phase 2: Restore in newest-first order (already ordered newest-first in index).
+    // Phase 2: Restore in newest-first order with pre-undo snapshots so mid-undo I/O failure reverts cleanly.
+    let mut pre_undo_snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let mut restored_paths = Vec::with_capacity(verified_steps.len());
-    for (rec, target, prev_bytes, _) in &verified_steps {
-        if let Some(bytes) = prev_bytes {
-            atomic_write_bytes(target, bytes)
-                .map_err(|e| format!("Atomic restore failed for '{}': {e}", rec.file_path))?;
-        } else if let Ok(meta) = fs::symlink_metadata(target) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing to remove symlink during batch rollback: {}",
-                    rec.file_path
-                ));
+
+    let restore_res = (|| -> Result<(), String> {
+        for (rec, target, prev_bytes, _) in &verified_steps {
+            let snap = fs::read(target).ok();
+            if let Some(bytes) = prev_bytes {
+                atomic_write_bytes(target, bytes)
+                    .map_err(|e| format!("Atomic restore failed for '{}': {e}", rec.file_path))?;
+            } else if let Ok(meta) = fs::symlink_metadata(target) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to remove symlink during batch rollback: {}",
+                        rec.file_path
+                    ));
+                }
+                fs::remove_file(target).map_err(|e| {
+                    format!(
+                        "Failed to remove created file '{}' during batch rollback: {e}",
+                        rec.file_path
+                    )
+                })?;
             }
-            fs::remove_file(target).map_err(|e| {
-                format!(
-                    "Failed to remove created file '{}' during batch rollback: {e}",
-                    rec.file_path
-                )
-            })?;
+            pre_undo_snapshots.push((target.clone(), snap));
+            restored_paths.push(rec.file_path.clone());
         }
-        restored_paths.push(rec.file_path.clone());
+        Ok(())
+    })();
+
+    if let Err(err) = restore_res {
+        for (path, snap) in pre_undo_snapshots.iter().rev() {
+            match snap {
+                Some(bytes) => {
+                    let _ = atomic_write_bytes(path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        return Err(err);
     }
 
     records.retain(|r| r.batch_id.as_deref() != Some(batch_id));

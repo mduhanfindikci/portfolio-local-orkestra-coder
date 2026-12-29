@@ -285,3 +285,105 @@ fn load_attached_context_caps_files_and_skips_unsafe_paths() {
     assert!(!ctx.contains("escape.rs"));
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn mcp_connected_tools_for_fails_closed_when_enabled_list_is_empty() {
+    let tmp = make_temp_dir("mcp-failclosed");
+    let script = tmp.join("mock.mjs");
+    fs::write(
+        &script,
+        r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 't1', description: 'd', inputSchema: {} }] } }) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let mgr = McpManager::new();
+    mgr.connect(McpServerConfig {
+        id: "srv-a".to_string(),
+        name: "A".to_string(),
+        command: "node".to_string(),
+        args: vec![script.to_string_lossy().to_string()],
+        env: HashMap::new(),
+        auto_approved_tools: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Empty enabled list MUST fail closed (expose ZERO tools!).
+    assert!(mgr.connected_tools_for(&[]).await.is_empty());
+    // Explicit server ID exposes its tools.
+    assert_eq!(
+        mgr.connected_tools_for(&["srv-a".to_string()]).await.len(),
+        1
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn mcp_crashed_server_is_pruned_from_connected_statuses_on_eof() {
+    let tmp = make_temp_dir("mcp-crash");
+    let script = tmp.join("crash.mjs");
+    fs::write(
+        &script,
+        r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }) + '\n');
+    setTimeout(() => process.exit(1), 40);
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let mgr = McpManager::new();
+    mgr.connect(McpServerConfig {
+        id: "crash-srv".to_string(),
+        name: "Crash".to_string(),
+        command: "node".to_string(),
+        args: vec![script.to_string_lossy().to_string()],
+        env: HashMap::new(),
+        auto_approved_tools: vec![],
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(mgr.list_connected_statuses().await.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mcp_config_rejects_invalid_env_keys_and_null_bytes() {
+    let data = make_temp_dir("mcp-env-sec");
+    let mut bad_env = HashMap::new();
+    bad_env.insert("BAD=KEY".to_string(), "val".to_string());
+    let cfg = McpServerConfig {
+        id: "srv-env".to_string(),
+        name: "Env".to_string(),
+        command: "node".to_string(),
+        args: vec![],
+        env: bad_env,
+        auto_approved_tools: vec![],
+    };
+    assert!(save_mcp_servers_in(&data, &[cfg]).is_err());
+    let _ = fs::remove_dir_all(&data);
+}

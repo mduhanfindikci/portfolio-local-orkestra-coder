@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
@@ -19,6 +19,8 @@ pub const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_MCP_RESULT_BYTES: usize = 4 * 1024;
 const MCP_STDERR_RING_BYTES: usize = 128 * 1024;
 const MCP_STDERR_MAX_LINES: usize = 64;
+const MAX_MCP_STDOUT_LINE_BYTES: usize = 1024 * 1024;
+const MAX_MCP_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 fn servers_file_in(data_dir: &Path) -> PathBuf {
     data_dir.join("mcp_servers.json")
@@ -75,6 +77,20 @@ fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
             ));
         }
     }
+    for (k, v) in &cfg.env {
+        if k.trim().is_empty() || k.contains('\0') || k.contains('=') {
+            return Err(format!(
+                "MCP server '{}' has an invalid environment variable key '{k}'.",
+                cfg.name
+            ));
+        }
+        if v.contains('\0') {
+            return Err(format!(
+                "MCP server '{}' contains a null byte in environment variable '{k}'.",
+                cfg.name
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -82,6 +98,54 @@ fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
 /// A tool auto-runs only if the user explicitly added its exact name to `auto_approved_tools`.
 pub fn is_tool_auto_approved(server: &McpServerConfig, tool_name: &str) -> bool {
     server.auto_approved_tools.iter().any(|t| t == tool_name)
+}
+
+/// Reads a single `\n`-terminated line with a strict memory cap so oversized lines without
+/// newlines cannot trigger OOM. Returns `Ok(None)` on EOF or `Ok(Some((line, overflowed)))`.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut raw = Vec::new();
+    let mut overflowed = false;
+
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if raw.is_empty() && !overflowed {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let chunk = &buf[..pos];
+            if !overflowed && raw.len().saturating_add(chunk.len()) <= max_bytes {
+                raw.extend_from_slice(chunk);
+            } else {
+                overflowed = true;
+                raw.clear();
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = buf.len();
+            if !overflowed && raw.len().saturating_add(len) <= max_bytes {
+                raw.extend_from_slice(buf);
+            } else {
+                overflowed = true;
+                raw.clear();
+            }
+            reader.consume(len);
+        }
+    }
+
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    Ok(Some((
+        String::from_utf8_lossy(&raw).into_owned(),
+        overflowed,
+    )))
 }
 
 struct McpConnection {
@@ -96,7 +160,40 @@ struct McpConnection {
     stderr_task: JoinHandle<()>,
 }
 
+impl Drop for McpConnection {
+    fn drop(&mut self) {
+        self.stdout_task.abort();
+        self.stderr_task.abort();
+        if let Ok(mut map) = self.pending.lock() {
+            map.clear();
+        }
+    }
+}
+
 impl McpConnection {
+    async fn write_line_bounded(&self, line: &str) -> Result<(), String> {
+        let write_fut = async {
+            let mut stdin = self.stdin.lock().await;
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("MCP stdin write failed: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("MCP stdin flush failed: {e}"))?;
+            Ok::<(), String>(())
+        };
+        tokio::time::timeout(MCP_RPC_TIMEOUT, write_fut)
+            .await
+            .map_err(|_| {
+                format!(
+                    "MCP stdin write timed out after {}s.",
+                    MCP_RPC_TIMEOUT.as_secs()
+                )
+            })?
+    }
+
     async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
         let payload = json!({
             "jsonrpc": "2.0",
@@ -106,16 +203,7 @@ impl McpConnection {
         let mut line =
             serde_json::to_string(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
         line.push('\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("MCP stdin write failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("MCP stdin flush failed: {e}"))?;
-        Ok(())
+        self.write_line_bounded(&line).await
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -136,21 +224,7 @@ impl McpConnection {
             serde_json::to_string(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
         line.push('\n');
 
-        let write_res = async {
-            let mut stdin = self.stdin.lock().await;
-            stdin
-                .write_all(line.as_bytes())
-                .await
-                .map_err(|e| format!("MCP stdin write failed: {e}"))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|e| format!("MCP stdin flush failed: {e}"))?;
-            Ok::<(), String>(())
-        }
-        .await;
-
-        if let Err(err) = write_res {
+        if let Err(err) = self.write_line_bounded(&line).await {
             let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             map.remove(&id);
             return Err(err);
@@ -168,7 +242,7 @@ impl McpConnection {
                 Ok(resp.get("result").cloned().unwrap_or(Value::Null))
             }
             Ok(Err(_)) => Err(format!(
-                "MCP server '{}' closed stdout before responding to '{method}'.",
+                "MCP server '{}' closed or disconnected before responding to '{method}'.",
                 self.config.name
             )),
             Err(_) => {
@@ -194,16 +268,38 @@ impl McpConnection {
     async fn shutdown(&self) {
         self.stdout_task.abort();
         self.stderr_task.abort();
+        // Wake all waiting RPC callers immediately on shutdown instead of waiting for 30s timeout.
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.clear();
+        }
         let mut child = self.child.lock().await;
+        // Kill entire Unix process group so npx/uvx grandchildren are cleaned up without unsafe FFI.
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
 }
 
+struct ActiveEntry {
+    generation: u64,
+    conn: Arc<McpConnection>,
+}
+
 /// Thread-safe manager for active stdio MCP server connections.
 #[derive(Default)]
 pub struct McpManager {
-    connections: Mutex<HashMap<String, Arc<McpConnection>>>,
+    connections: Arc<Mutex<HashMap<String, ActiveEntry>>>,
+    generations: Arc<StdMutex<HashMap<String, u64>>>,
+    next_gen: AtomicU64,
 }
 
 impl McpManager {
@@ -211,12 +307,32 @@ impl McpManager {
         Self::default()
     }
 
+    fn bump_generation(&self, server_id: &str) -> u64 {
+        let g = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut map = self.generations.lock().unwrap_or_else(|p| p.into_inner());
+        map.insert(server_id.to_string(), g);
+        g
+    }
+
+    fn is_current_generation(&self, server_id: &str, gen: u64) -> bool {
+        let map = self.generations.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(server_id).copied() == Some(gen)
+    }
+
     /// Spawns a configured stdio MCP server, completes MCP initialization handshake,
     /// and discovers available tools via `tools/list`.
     pub async fn connect(&self, cfg: McpServerConfig) -> Result<McpServerStatus, String> {
         validate_server_config(&cfg)?;
-        // Disconnect any previous instance for the same id cleanly first.
-        self.disconnect(&cfg.id).await;
+        let my_gen = self.bump_generation(&cfg.id);
+
+        // Cleanly close any existing live connection for this server_id first.
+        let prev = {
+            let mut guard = self.connections.lock().await;
+            guard.remove(&cfg.id)
+        };
+        if let Some(old) = prev {
+            old.conn.shutdown().await;
+        }
 
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args)
@@ -226,6 +342,8 @@ impl McpManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| {
             format!(
@@ -253,9 +371,16 @@ impl McpManager {
             Arc::new(StdMutex::new(VecDeque::with_capacity(MCP_STDERR_MAX_LINES)));
 
         let pending_reader = pending.clone();
+        let conns_for_eof = self.connections.clone();
+        let server_id_eof = cfg.id.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some((line, overflowed))) =
+                read_bounded_line(&mut reader, MAX_MCP_STDOUT_LINE_BYTES).await
+            {
+                if overflowed {
+                    continue;
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() || !trimmed.starts_with('{') {
                     continue;
@@ -273,17 +398,32 @@ impl McpManager {
                     }
                 }
             }
-            // Drop any remaining senders so waiters fail fast on EOF.
-            let mut map = pending_reader.lock().unwrap_or_else(|p| p.into_inner());
-            map.clear();
+            // Drop remaining waiters and prune crashed server from live connections on EOF.
+            {
+                let mut map = pending_reader.lock().unwrap_or_else(|p| p.into_inner());
+                map.clear();
+            }
+            let mut guard = conns_for_eof.lock().await;
+            if guard
+                .get(&server_id_eof)
+                .is_some_and(|entry| entry.generation == my_gen)
+            {
+                guard.remove(&server_id_eof);
+            }
         });
 
         let ring_reader = stderr_ring.clone();
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut reader = BufReader::new(stderr);
             let mut total_bytes = 0usize;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let clipped: String = line.chars().take(512).collect();
+            while let Ok(Some((line, overflowed))) =
+                read_bounded_line(&mut reader, MAX_MCP_STDERR_LINE_BYTES).await
+            {
+                let clipped: String = if overflowed {
+                    "[stderr line truncated > 16 KB]".to_string()
+                } else {
+                    line.chars().take(512).collect()
+                };
                 let mut ring = ring_reader.lock().unwrap_or_else(|p| p.into_inner());
                 while ring.len() >= MCP_STDERR_MAX_LINES
                     || total_bytes.saturating_add(clipped.len()) > MCP_STDERR_RING_BYTES
@@ -311,7 +451,6 @@ impl McpManager {
             stderr_task,
         };
 
-        // MCP JSON-RPC 2.0 handshake: initialize -> notifications/initialized -> tools/list
         let init_res = conn
             .rpc_call(
                 "initialize",
@@ -343,6 +482,12 @@ impl McpManager {
                 return Err(err);
             }
         };
+
+        // Guard against concurrent disconnect/delete/reconnect during handshake.
+        if !self.is_current_generation(&cfg.id, my_gen) {
+            conn.shutdown().await;
+            return Err("MCP connection superseded or disconnected during handshake.".to_string());
+        }
 
         let tools: Vec<McpToolInfo> = tools_val
             .get("tools")
@@ -388,27 +533,43 @@ impl McpManager {
         };
 
         let mut guard = self.connections.lock().await;
-        guard.insert(cfg.id, Arc::new(conn));
+        if !self.is_current_generation(&cfg.id, my_gen) {
+            drop(guard);
+            conn.shutdown().await;
+            return Err("MCP connection superseded or disconnected during handshake.".to_string());
+        }
+        guard.insert(
+            cfg.id,
+            ActiveEntry {
+                generation: my_gen,
+                conn: Arc::new(conn),
+            },
+        );
         Ok(status)
     }
 
     pub async fn disconnect(&self, server_id: &str) {
+        self.bump_generation(server_id);
         let removed = {
             let mut guard = self.connections.lock().await;
             guard.remove(server_id)
         };
-        if let Some(arc_conn) = removed {
-            arc_conn.shutdown().await;
+        if let Some(entry) = removed {
+            entry.conn.shutdown().await;
         }
     }
 
     pub async fn shutdown_all(&self) {
-        let drained: Vec<Arc<McpConnection>> = {
+        {
+            let mut gens = self.generations.lock().unwrap_or_else(|p| p.into_inner());
+            gens.clear();
+        }
+        let drained: Vec<ActiveEntry> = {
             let mut guard = self.connections.lock().await;
             guard.drain().map(|(_, v)| v).collect()
         };
-        for arc_conn in drained {
-            arc_conn.shutdown().await;
+        for entry in drained {
+            entry.conn.shutdown().await;
         }
     }
 
@@ -416,39 +577,32 @@ impl McpManager {
         let guard = self.connections.lock().await;
         guard
             .values()
-            .map(|c| McpServerStatus {
-                id: c.config.id.clone(),
-                name: c.config.name.clone(),
+            .map(|e| McpServerStatus {
+                id: e.conn.config.id.clone(),
+                name: e.conn.config.name.clone(),
                 status: "CONNECTED".to_string(),
-                tools: c.tools.clone(),
+                tools: e.conn.tools.clone(),
                 last_error: None,
-                stderr_tail: c.stderr_tail(),
+                stderr_tail: e.conn.stderr_tail(),
             })
             .collect()
     }
 
-    /// Returns `(config, tools)` for connected servers included in `enabled_ids`.
+    /// Returns `(config, tools)` strictly for connected servers explicitly listed in `enabled_ids`.
+    /// Fails closed (returns empty vec) when `enabled_ids` is empty!
     pub async fn connected_tools_for(
         &self,
         enabled_ids: &[String],
     ) -> Vec<(McpServerConfig, Vec<McpToolInfo>)> {
+        if enabled_ids.is_empty() {
+            return vec![];
+        }
         let guard = self.connections.lock().await;
         guard
             .values()
-            .filter(|c| enabled_ids.is_empty() || enabled_ids.iter().any(|id| id == &c.config.id))
-            .map(|c| (c.config.clone(), c.tools.clone()))
+            .filter(|e| enabled_ids.iter().any(|id| id == &e.conn.config.id))
+            .map(|e| (e.conn.config.clone(), e.conn.tools.clone()))
             .collect()
-    }
-
-    /// Returns server config if connected (used by orchestrator for auto-approval checks).
-    pub async fn connected_config(&self, server_id: &str) -> Option<McpServerConfig> {
-        let guard = self.connections.lock().await;
-        guard.get(server_id).map(|c| c.config.clone())
-    }
-
-    /// Updates cached `auto_approved_tools` for a live connection when user edits permissions.
-    pub async fn update_live_allowlist(&self, _server_id: &str, _allowlist: &[String]) {
-        // Re-read persisted config via `load_mcp_servers` inside approval checks to stay single-source-of-truth.
     }
 
     pub async fn call_tool(
@@ -459,7 +613,7 @@ impl McpManager {
     ) -> Result<McpToolCallResult, String> {
         let conn = {
             let guard = self.connections.lock().await;
-            guard.get(server_id).cloned()
+            guard.get(server_id).map(|e| e.conn.clone())
         }
         .ok_or_else(|| format!("MCP server '{server_id}' is not connected."))?;
 

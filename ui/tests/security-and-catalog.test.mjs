@@ -113,3 +113,21 @@ test("BrainDrawer and McpAppsPanel enforce mid-run MCP approval and unified diff
   assert.match(mcpSrc, /autoApprovedTools/);
   assert.match(mcpSrc, /role="alertdialog"/);
 });
+
+test("injectPreviewSandboxCsp cannot be bypassed by HTML comments containing <head>", () => {
+  const src = readFileSync(
+    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
+    "utf8"
+  );
+  // Must strip comments or guard against commented <head> before injecting CSP meta.
+  assert.match(src, /<!--\[\\s\\S\]\*\?-->|<!--[\s\S]*?-->/);
+});
+
+test("Rust IPC rejects duplicate run_id and masks MCP env secrets over IPC", () => {
+  const rustSrc = readFileSync(
+    path.join(uiRoot, "..", "src-tauri", "src", "lib.rs"),
+    "utf8"
+  );
+  assert.match(rustSrc, /contains_key\(&run_id\)/);
+  assert.match(rustSrc, /"\*\*\*"/);
+});

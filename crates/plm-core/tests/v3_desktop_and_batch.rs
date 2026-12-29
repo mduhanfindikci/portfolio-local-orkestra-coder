@@ -211,3 +211,121 @@ fn multi_turn_same_file_batch_rollback_restores_exact_pre_run_state() {
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&data);
 }
+
+#[test]
+fn unity_editor_version_rejects_path_traversal_and_absolute_paths() {
+    let ws = make_temp_dir("unity-evil-ver");
+    fs::create_dir_all(ws.join("Assets")).unwrap();
+    fs::create_dir_all(ws.join("ProjectSettings")).unwrap();
+    fs::write(
+        ws.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: /tmp/evil-unity\n",
+    )
+    .unwrap();
+
+    let env = detect_project_environment(ws.to_str().unwrap()).unwrap();
+    // Malicious path-like m_EditorVersion must be rejected (None), never trusted.
+    assert_eq!(env.unity_version, None);
+
+    fs::write(
+        ws.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: ../../tmp/evil\n",
+    )
+    .unwrap();
+    let env2 = detect_project_environment(ws.to_str().unwrap()).unwrap();
+    assert_eq!(env2.unity_version, None);
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn case_insensitive_git_directory_is_blocked() {
+    let ws = make_temp_dir("case-git");
+    let data = make_temp_dir("case-git-data");
+
+    let res = apply_batch_with_checkpoints_in(
+        &data,
+        ws.to_str().unwrap(),
+        &[BatchApplyItem {
+            rel_path: ".GIT/hooks/pre-commit".to_string(),
+            content: "#!/bin/sh\necho pwn\n".to_string(),
+        }],
+        "case git test",
+        None,
+    );
+    assert!(res.is_err());
+    assert!(!ws.join(".GIT").exists());
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[test]
+fn batch_apply_rejects_duplicate_normalized_paths_and_never_splits_active_batch_on_eviction() {
+    let ws = make_temp_dir("batch-dup-evict");
+    let data = make_temp_dir("batch-dup-evict-data");
+
+    // Duplicate normalized target within a single batch must be rejected before writing.
+    let dup_res = apply_batch_with_checkpoints_in(
+        &data,
+        ws.to_str().unwrap(),
+        &[
+            BatchApplyItem {
+                rel_path: "foo.txt".to_string(),
+                content: "one".to_string(),
+            },
+            BatchApplyItem {
+                rel_path: "./foo.txt".to_string(),
+                content: "two".to_string(),
+            },
+        ],
+        "dup test",
+        None,
+    );
+    assert!(dup_res.is_err());
+    assert!(!ws.join("foo.txt").exists());
+
+    // Fill 25 single-file checkpoints first, then run a 2-turn batch of 10 files (total 35 > 30).
+    // Eviction must drop OLD unrelated checkpoints, NEVER split the active batch!
+    for i in 0..25 {
+        apply_batch_with_checkpoints_in(
+            &data,
+            ws.to_str().unwrap(),
+            &[BatchApplyItem {
+                rel_path: format!("old_{i}.txt"),
+                content: format!("old {i}"),
+            }],
+            "old",
+            None,
+        )
+        .unwrap();
+    }
+
+    let turn1_items: Vec<BatchApplyItem> = (0..6)
+        .map(|i| BatchApplyItem {
+            rel_path: format!("active_{i}.txt"),
+            content: "t1".to_string(),
+        })
+        .collect();
+    let (bid, _) =
+        apply_batch_with_checkpoints_in(&data, ws.to_str().unwrap(), &turn1_items, "t1", None)
+            .unwrap();
+
+    let turn2_items: Vec<BatchApplyItem> = (0..6)
+        .map(|i| BatchApplyItem {
+            rel_path: format!("active_{i}.txt"),
+            content: "t2".to_string(),
+        })
+        .collect();
+    apply_batch_with_checkpoints_in(&data, ws.to_str().unwrap(), &turn2_items, "t2", Some(&bid))
+        .unwrap();
+
+    // Rolling back the active batch MUST cleanly delete ALL 6 newly created files!
+    undo_batch_checkpoints_in(&data, &bid).expect("undo active batch intact");
+    for i in 0..6 {
+        assert!(!ws.join(format!("active_{i}.txt")).exists());
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&data);
+}

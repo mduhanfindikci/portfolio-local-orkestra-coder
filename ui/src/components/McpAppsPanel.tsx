@@ -120,6 +120,10 @@ export function McpAppsPanel({
       .trim()
       .split(/\s+/)
       .filter(Boolean);
+    const commandOrArgsChanged =
+      !existing ||
+      existing.command !== editCmd.trim() ||
+      JSON.stringify(existing.args) !== JSON.stringify(args);
     try {
       await onSaveServer({
         id: editId.trim(),
@@ -127,7 +131,9 @@ export function McpAppsPanel({
         command: editCmd.trim(),
         args,
         env: existing?.env ?? {},
-        autoApprovedTools: existing?.autoApprovedTools ?? [],
+        autoApprovedTools: commandOrArgsChanged
+          ? []
+          : (existing?.autoApprovedTools ?? []),
       });
       setFormOpen(false);
     } catch (e) {

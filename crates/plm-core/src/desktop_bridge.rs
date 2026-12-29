@@ -5,15 +5,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+fn is_safe_unity_version(ver: &str) -> bool {
+    !ver.is_empty()
+        && ver.len() <= 64
+        && !ver.contains("..")
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn parse_unity_version(workspace: &Path) -> Option<String> {
-    let version_file = workspace.join("ProjectSettings").join("ProjectVersion.txt");
+    let version_file = safe_join_canonical(workspace, "ProjectSettings/ProjectVersion.txt").ok()?;
     let raw = fs::read_to_string(version_file).ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("m_EditorVersion:") {
             let trimmed = rest.trim();
-            if !trimmed.is_empty() {
+            if is_safe_unity_version(trimmed) {
                 return Some(trimmed.to_string());
             }
+            return None;
         }
     }
     None
@@ -34,15 +44,19 @@ fn find_cli_in_path(bin: &str) -> Option<PathBuf> {
 
 fn find_unity_editor_binary(version: Option<&str>) -> Option<PathBuf> {
     let hub_root = Path::new("/Applications/Unity/Hub/Editor");
-    if let Some(ver) = version {
+    if let Some(ver) = version.filter(|v| is_safe_unity_version(v)) {
         let exact = hub_root
             .join(ver)
             .join("Unity.app")
             .join("Contents")
             .join("MacOS")
             .join("Unity");
-        if exact.is_file() {
-            return Some(exact);
+        if let (Ok(canon_root), Ok(canon_bin)) =
+            (fs::canonicalize(hub_root), fs::canonicalize(&exact))
+        {
+            if canon_bin.starts_with(&canon_root) && canon_bin.is_file() {
+                return Some(canon_bin);
+            }
         }
     }
     let standalone = Path::new("/Applications/Unity/Unity.app/Contents/MacOS/Unity");

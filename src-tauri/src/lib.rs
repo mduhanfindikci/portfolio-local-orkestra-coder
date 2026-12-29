@@ -128,6 +128,9 @@ async fn cmd_start_run(
 
     {
         let mut map = state.active_runs.lock().unwrap_or_else(|p| p.into_inner());
+        if map.contains_key(&run_id) {
+            return Err(format!("Run '{run_id}' is already active."));
+        }
         if map.len() >= MAX_CONCURRENT_RUNS {
             return Err(
                 "Another run is already in progress. Stop it before starting a new one."
@@ -317,9 +320,21 @@ fn cmd_open_in_desktop_app(
     open_workspace_in_app(&auth, &app_id, rel_path.as_deref(), line)
 }
 
+fn mask_server_env(mut cfg: McpServerConfig) -> McpServerConfig {
+    for val in cfg.env.values_mut() {
+        if !val.is_empty() {
+            *val = "***".to_string();
+        }
+    }
+    cfg
+}
+
 #[tauri::command]
 fn cmd_list_mcp_servers() -> Vec<McpServerConfig> {
     load_mcp_servers()
+        .into_iter()
+        .map(mask_server_env)
+        .collect()
 }
 
 #[tauri::command]
@@ -328,15 +343,39 @@ async fn cmd_list_mcp_statuses(state: State<'_, AppState>) -> Result<Vec<McpServ
 }
 
 #[tauri::command]
-fn cmd_save_mcp_server(server: McpServerConfig) -> Result<Vec<McpServerConfig>, String> {
+async fn cmd_save_mcp_server(
+    state: State<'_, AppState>,
+    mut server: McpServerConfig,
+) -> Result<Vec<McpServerConfig>, String> {
     let mut list = load_mcp_servers();
+    let mut config_changed = false;
+
     if let Some(existing) = list.iter_mut().find(|s| s.id == server.id) {
-        *existing = server;
+        // Restore masked env placeholders cleanly from existing persisted secrets.
+        for (k, v) in server.env.iter_mut() {
+            if v == "***" {
+                if let Some(orig) = existing.env.get(k) {
+                    *v = orig.clone();
+                }
+            }
+        }
+        config_changed = existing.command != server.command
+            || existing.args != server.args
+            || existing.env != server.env;
+        if config_changed {
+            // Security: changing command/args/env MUST invalidate prior auto-approvals!
+            server.auto_approved_tools.clear();
+        }
+        *existing = server.clone();
     } else {
-        list.push(server);
+        list.push(server.clone());
     }
+
     save_mcp_servers(&list)?;
-    Ok(list)
+    if config_changed {
+        state.mcp.disconnect(&server.id).await;
+    }
+    Ok(list.into_iter().map(mask_server_env).collect())
 }
 
 #[tauri::command]
@@ -348,7 +387,7 @@ async fn cmd_delete_mcp_server(
     let mut list = load_mcp_servers();
     list.retain(|s| s.id != server_id);
     save_mcp_servers(&list)?;
-    Ok(list)
+    Ok(list.into_iter().map(mask_server_env).collect())
 }
 
 #[tauri::command]
