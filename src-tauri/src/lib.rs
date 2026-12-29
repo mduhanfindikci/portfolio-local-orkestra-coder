@@ -1,14 +1,18 @@
 use plm_core::checkpoint::{
-    apply_file_with_checkpoint, list_checkpoints, list_workspace_files, read_workspace_file,
+    apply_batch_with_checkpoints, apply_file_with_checkpoint, list_checkpoints,
+    list_workspace_files, preview_workspace_diff, read_workspace_file, undo_batch_checkpoints,
     undo_checkpoint, validate_workspace_root,
 };
 use plm_core::cli_runner::CancelSignal;
+use plm_core::desktop_bridge::{detect_project_environment, open_workspace_in_app};
 use plm_core::discovery::discover_system_cached;
+use plm_core::mcp_client::{load_mcp_servers, save_mcp_servers, McpManager};
 use plm_core::memory::{load_sessions_json, save_sessions_json};
-use plm_core::orchestrator::{execute_run, verify_workspace_project};
+use plm_core::orchestrator::{execute_run_with_mcp, verify_workspace_project, McpApprovalHub};
 use plm_core::types::{
-    CheckpointRecord, EngineEvent, ProjectVerificationResult, RunRequest, SystemSnapshot,
-    WorkspaceFileEntry,
+    BatchApplyItem, CheckpointRecord, EngineEvent, FileDiffPreview, McpServerConfig,
+    McpServerStatus, McpToolCallResult, ProjectEnvironment, ProjectVerificationResult, RunRequest,
+    SystemSnapshot, WorkspaceFileEntry,
 };
 use plm_core::voice::VoiceController;
 use std::collections::HashMap;
@@ -22,6 +26,8 @@ pub struct AppState {
     pub active_runs: Mutex<HashMap<String, CancelSignal>>,
     pub voice: Arc<VoiceController>,
     pub authorized_workspace: Mutex<Option<PathBuf>>,
+    pub mcp: Arc<McpManager>,
+    pub mcp_approvals: Arc<McpApprovalHub>,
 }
 
 impl Default for AppState {
@@ -30,6 +36,8 @@ impl Default for AppState {
             active_runs: Mutex::new(HashMap::new()),
             voice: Arc::new(VoiceController::new()),
             authorized_workspace: Mutex::new(None),
+            mcp: Arc::new(McpManager::new()),
+            mcp_approvals: Arc::new(McpApprovalHub::new()),
         }
     }
 }
@@ -70,6 +78,15 @@ async fn cmd_discover_system(
         }
     }
     Ok(snap)
+}
+
+#[tauri::command]
+fn cmd_detect_project_env(
+    state: State<'_, AppState>,
+    workspace: String,
+) -> Result<ProjectEnvironment, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    detect_project_environment(&auth)
 }
 
 #[tauri::command]
@@ -130,6 +147,8 @@ async fn cmd_start_run(
     request.workspace_path = auth_ws;
 
     let voice = state.voice.clone();
+    let mcp = state.mcp.clone();
+    let approvals = state.mcp_approvals.clone();
     let lang = request.lang.clone();
     let app_handle = app.clone();
     let run_id_done = run_id.clone();
@@ -139,7 +158,7 @@ async fn cmd_start_run(
         let emit_voice = voice.clone();
         let emit_lang = lang.clone();
 
-        let res = execute_run(request, cancel, move |ev| {
+        let res = execute_run_with_mcp(request, cancel, mcp, approvals.clone(), move |ev| {
             if let EngineEvent::VoiceSpoken { ref text, .. } = ev {
                 let voice_c = emit_voice.clone();
                 let txt = text.clone();
@@ -151,6 +170,8 @@ async fn cmd_start_run(
             let _ = emit_app.emit("plm:event", &ev);
         })
         .await;
+
+        approvals.cancel_run(&run_id_done);
 
         if let Err(err) = res {
             let _ = app_handle.emit(
@@ -178,12 +199,24 @@ fn cmd_cancel_run(state: State<'_, AppState>, run_id: Option<String>) {
         if let Some(sig) = map.get(&id) {
             sig.cancel();
         }
+        state.mcp_approvals.cancel_run(&id);
     } else {
-        for sig in map.values() {
+        for (id, sig) in map.iter() {
             sig.cancel();
+            state.mcp_approvals.cancel_run(id);
         }
     }
     state.voice.stop();
+}
+
+#[tauri::command]
+fn cmd_resolve_mcp_approval(
+    state: State<'_, AppState>,
+    run_id: String,
+    call_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    state.mcp_approvals.resolve(&run_id, &call_id, approved)
 }
 
 #[tauri::command]
@@ -210,7 +243,7 @@ fn cmd_list_workspace_files(
     workspace: String,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
     let auth = require_authorized_workspace(&state, &workspace)?;
-    list_workspace_files(&auth, 160)
+    list_workspace_files(&auth, 200)
 }
 
 #[tauri::command]
@@ -221,6 +254,17 @@ fn cmd_read_workspace_file(
 ) -> Result<String, String> {
     let auth = require_authorized_workspace(&state, &workspace)?;
     read_workspace_file(&auth, &rel_path)
+}
+
+#[tauri::command]
+fn cmd_preview_file_diff(
+    state: State<'_, AppState>,
+    workspace: String,
+    rel_path: String,
+    content: String,
+) -> Result<FileDiffPreview, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    preview_workspace_diff(&auth, &rel_path, &content)
 }
 
 #[tauri::command]
@@ -236,6 +280,17 @@ fn cmd_apply_vibecode_file(
 }
 
 #[tauri::command]
+fn cmd_apply_batch_files(
+    state: State<'_, AppState>,
+    workspace: String,
+    items: Vec<BatchApplyItem>,
+    label: String,
+) -> Result<(String, Vec<CheckpointRecord>), String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    apply_batch_with_checkpoints(&auth, &items, &label, None)
+}
+
+#[tauri::command]
 fn cmd_list_checkpoints() -> Vec<CheckpointRecord> {
     list_checkpoints()
 }
@@ -243,6 +298,97 @@ fn cmd_list_checkpoints() -> Vec<CheckpointRecord> {
 #[tauri::command]
 fn cmd_undo_checkpoint(checkpoint_id: String) -> Result<String, String> {
     undo_checkpoint(&checkpoint_id)
+}
+
+#[tauri::command]
+fn cmd_undo_batch(batch_id: String) -> Result<Vec<String>, String> {
+    undo_batch_checkpoints(&batch_id)
+}
+
+#[tauri::command]
+fn cmd_open_in_desktop_app(
+    state: State<'_, AppState>,
+    workspace: String,
+    app_id: String,
+    rel_path: Option<String>,
+    line: Option<u32>,
+) -> Result<String, String> {
+    let auth = require_authorized_workspace(&state, &workspace)?;
+    open_workspace_in_app(&auth, &app_id, rel_path.as_deref(), line)
+}
+
+#[tauri::command]
+fn cmd_list_mcp_servers() -> Vec<McpServerConfig> {
+    load_mcp_servers()
+}
+
+#[tauri::command]
+async fn cmd_list_mcp_statuses(state: State<'_, AppState>) -> Result<Vec<McpServerStatus>, String> {
+    Ok(state.mcp.list_connected_statuses().await)
+}
+
+#[tauri::command]
+fn cmd_save_mcp_server(server: McpServerConfig) -> Result<Vec<McpServerConfig>, String> {
+    let mut list = load_mcp_servers();
+    if let Some(existing) = list.iter_mut().find(|s| s.id == server.id) {
+        *existing = server;
+    } else {
+        list.push(server);
+    }
+    save_mcp_servers(&list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+async fn cmd_delete_mcp_server(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<McpServerConfig>, String> {
+    state.mcp.disconnect(&server_id).await;
+    let mut list = load_mcp_servers();
+    list.retain(|s| s.id != server_id);
+    save_mcp_servers(&list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+async fn cmd_connect_mcp_server(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<McpServerStatus, String> {
+    let cfg = load_mcp_servers()
+        .into_iter()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| format!("MCP server '{server_id}' not found in configuration."))?;
+    state.mcp.connect(cfg).await
+}
+
+#[tauri::command]
+async fn cmd_disconnect_mcp_server(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<(), String> {
+    state.mcp.disconnect(&server_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cmd_call_mcp_tool(
+    state: State<'_, AppState>,
+    server_id: String,
+    tool_name: String,
+    arguments_json: String,
+    confirmed: bool,
+) -> Result<McpToolCallResult, String> {
+    if !confirmed {
+        return Err(
+            "Manual MCP tool execution requires explicit user confirmation before running."
+                .to_string(),
+        );
+    }
+    let args: serde_json::Value = serde_json::from_str(&arguments_json)
+        .map_err(|e| format!("Invalid tool arguments JSON: {e}"))?;
+    state.mcp.call_tool(&server_id, &tool_name, args).await
 }
 
 #[tauri::command]
@@ -257,24 +403,62 @@ fn cmd_save_sessions(payload: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             cmd_discover_system,
+            cmd_detect_project_env,
             cmd_set_workspace,
             cmd_verify_workspace,
             cmd_start_run,
             cmd_cancel_run,
+            cmd_resolve_mcp_approval,
             cmd_speak_text,
             cmd_stop_voice,
             cmd_list_workspace_files,
             cmd_read_workspace_file,
+            cmd_preview_file_diff,
             cmd_apply_vibecode_file,
+            cmd_apply_batch_files,
             cmd_list_checkpoints,
             cmd_undo_checkpoint,
+            cmd_undo_batch,
+            cmd_open_in_desktop_app,
+            cmd_list_mcp_servers,
+            cmd_list_mcp_statuses,
+            cmd_save_mcp_server,
+            cmd_delete_mcp_server,
+            cmd_connect_mcp_server,
+            cmd_disconnect_mcp_server,
+            cmd_call_mcp_tool,
             cmd_load_sessions,
-            cmd_save_sessions,
+            cmd_save_sessions
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Portfolio Local Orkestra Coder");
+        .build(tauri::generate_context!())
+        .expect("error while building Portfolio Local Orkestra Coder");
+
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        }
+        tauri::RunEvent::Exit => {
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                let mcp = st.mcp.clone();
+                tauri::async_runtime::block_on(async move {
+                    mcp.shutdown_all().await;
+                });
+            }
+        }
+        _ => {}
+    });
 }

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default capability for Portfolio Local Orkestra Coder main window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:allow-open"]
 }
