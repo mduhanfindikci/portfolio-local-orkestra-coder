@@ -5,7 +5,7 @@ use crate::cli_runner::{run_command_streaming, run_local_cli, CancelSignal};
 use crate::desktop_bridge::detect_project_environment;
 use crate::discovery::{discover_system_cached, enriched_path};
 use crate::mcp_client::{is_tool_auto_approved, load_mcp_servers, McpManager};
-use crate::ollama::{stream_chat, OllamaMessage};
+use crate::ollama::{stream_chat_with_options, OllamaMessage};
 use crate::types::{
     BatchApplyItem, BrainStepStatus, ChatHistoryItem, EngineEvent, ExecutionMode, Lane,
     McpToolInfo, ProjectVerificationResult, RunRequest, RunStrategy, StageModelConfig,
@@ -815,6 +815,8 @@ where
                             run_id: req.run_id.clone(),
                             elapsed_ms: run_start.elapsed().as_millis() as u64,
                             cancelled: out.cancelled || cancel.is_cancelled(),
+                            eval_tokens: None,
+                            tokens_per_sec: None,
                         });
                         return Ok(out.stdout);
                     }
@@ -859,6 +861,8 @@ where
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
             cancelled: false,
+            eval_tokens: None,
+            tokens_per_sec: None,
         });
         return Ok(msg.to_string());
     }
@@ -934,10 +938,11 @@ where
 
         let emit_c = emit.clone();
         let run_id_c = req.run_id.clone();
-        let out = stream_chat(
+        let out = stream_chat_with_options(
             &planner_model,
             msgs,
             false,
+            req.context_window,
             cancel.clone(),
             move |delta| {
                 emit_c(EngineEvent::ChatDelta {
@@ -954,6 +959,8 @@ where
                 run_id: req.run_id.clone(),
                 elapsed_ms: run_start.elapsed().as_millis() as u64,
                 cancelled: true,
+                eval_tokens: out.eval_tokens,
+                tokens_per_sec: out.tokens_per_sec,
             });
             return Ok(out.content);
         }
@@ -995,6 +1002,8 @@ where
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
             cancelled: false,
+            eval_tokens: out.eval_tokens,
+            tokens_per_sec: out.tokens_per_sec,
         });
         return Ok(out.content);
     }
@@ -1066,10 +1075,11 @@ where
     let mut plan_content = String::new();
     let mut plan_used_mcp = false;
     for hop in 0..3 {
-        let plan_out = stream_chat(
+        let plan_out = stream_chat_with_options(
             &planner_model,
             plan_msgs.clone(),
             false,
+            req.context_window,
             cancel.clone(),
             |_| {},
             |_| {},
@@ -1080,6 +1090,8 @@ where
                 run_id: req.run_id.clone(),
                 elapsed_ms: run_start.elapsed().as_millis() as u64,
                 cancelled: true,
+                eval_tokens: None,
+                tokens_per_sec: None,
             });
             return Ok(String::new());
         }
@@ -1122,10 +1134,11 @@ where
             "You are a concise background Planner Agent for role '{}'. Output ONLY 4 crisp bullet points: goal, exact file paths, key risks, and output format. Do NOT output mcp_tool blocks. {}",
             req.profession_name, lang_directive
         );
-        let synth = stream_chat(
+        let synth = stream_chat_with_options(
             &planner_model,
             plan_msgs,
             false,
+            req.context_window,
             cancel.clone(),
             |_| {},
             |_| {},
@@ -1213,10 +1226,11 @@ where
         },
     ];
 
-    let critic_out = stream_chat(
+    let critic_out = stream_chat_with_options(
         &critic_model,
         critic_msgs,
         false,
+        req.context_window,
         cancel.clone(),
         |_| {},
         |_| {},
@@ -1228,6 +1242,8 @@ where
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
             cancelled: true,
+            eval_tokens: None,
+            tokens_per_sec: None,
         });
         return Ok(String::new());
     }
@@ -1286,6 +1302,8 @@ where
     let mut final_content = String::new();
     let mut final_artifacts: Vec<VibecoderArtifact> = Vec::new();
     let mut run_batch_id: Option<String> = None;
+    let mut last_eval_tokens: Option<u64> = None;
+    let mut last_tok_per_sec: Option<f32> = None;
 
     if builder_model.starts_with("cli:") {
         emit(EngineEvent::BrainStep {
@@ -1417,10 +1435,11 @@ where
                 if stream_to_chat {
                     streamed_live = true;
                 }
-                let out = stream_chat(
+                let out = stream_chat_with_options(
                     &builder_model,
                     build_msgs.clone(),
                     false,
+                    req.context_window,
                     cancel.clone(),
                     move |delta| {
                         if stream_to_chat {
@@ -1433,6 +1452,8 @@ where
                     |_| {},
                 )
                 .await?;
+                last_eval_tokens = out.eval_tokens;
+                last_tok_per_sec = out.tokens_per_sec;
 
                 if cancel.is_cancelled() {
                     turn_content = out.content;
@@ -1482,15 +1503,18 @@ where
                     vibecoder_extra,
                     lang_directive
                 );
-                let synth = stream_chat(
+                let synth = stream_chat_with_options(
                     &builder_model,
                     build_msgs,
                     false,
+                    req.context_window,
                     cancel.clone(),
                     |_| {},
                     |_| {},
                 )
                 .await?;
+                last_eval_tokens = synth.eval_tokens;
+                last_tok_per_sec = synth.tokens_per_sec;
                 turn_content = synth.content;
             }
 
@@ -1557,10 +1581,11 @@ where
                         ),
                     },
                 ];
-                let rev = stream_chat(
+                let rev = stream_chat_with_options(
                     &critic_model,
                     review_msgs,
                     false,
+                    req.context_window,
                     cancel.clone(),
                     |_| {},
                     |_| {},
@@ -1686,6 +1711,8 @@ where
             run_id: req.run_id.clone(),
             elapsed_ms: run_start.elapsed().as_millis() as u64,
             cancelled: true,
+            eval_tokens: last_eval_tokens,
+            tokens_per_sec: last_tok_per_sec,
         });
         return Ok(final_content);
     }
@@ -1763,6 +1790,8 @@ where
         run_id: req.run_id.clone(),
         elapsed_ms: run_start.elapsed().as_millis() as u64,
         cancelled: cancel.is_cancelled(),
+        eval_tokens: last_eval_tokens,
+        tokens_per_sec: last_tok_per_sec,
     });
 
     Ok(final_content)

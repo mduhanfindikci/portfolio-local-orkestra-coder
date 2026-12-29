@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
+const MIN_CONTEXT_WINDOW: u32 = 2_048;
+const MAX_CONTEXT_WINDOW: u32 = 65_536;
 
 static OLLAMA_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -23,10 +25,38 @@ pub fn shared_ollama_client() -> Result<&'static reqwest::Client, String> {
         .ok_or_else(|| "Failed to initialize shared HTTP client".to_string())
 }
 
+pub fn clamp_context_window(ctx: Option<u32>) -> Option<u32> {
+    ctx.map(|v| v.clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW))
+}
+
+/// Computes real measured tokens/sec from Ollama's `eval_count` and `eval_duration` (nanoseconds).
+pub fn compute_tokens_per_sec(
+    eval_count: Option<u64>,
+    eval_duration_ns: Option<u64>,
+) -> Option<f32> {
+    let count = eval_count?;
+    let ns = eval_duration_ns?;
+    if count == 0 || ns == 0 {
+        return None;
+    }
+    let secs = (ns as f64) / 1_000_000_000.0;
+    let rate = (count as f64) / secs;
+    if rate.is_finite() && rate > 0.0 {
+        Some((rate * 10.0).round() as f32 / 10.0)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OllamaMessage {
     pub role: String,
     pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OllamaOptions {
+    num_ctx: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,12 +66,16 @@ struct OllamaChatRequest {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<OllamaOptions>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OllamaStreamChunk {
     message: Option<OllamaChunkMessage>,
     done: Option<bool>,
+    eval_count: Option<u64>,
+    eval_duration: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +88,8 @@ struct OllamaChunkMessage {
 pub struct OllamaOutput {
     pub content: String,
     pub thinking: String,
+    pub eval_tokens: Option<u64>,
+    pub tokens_per_sec: Option<f32>,
 }
 
 /// Accumulates raw bytes and extracts complete `\n`-delimited lines BEFORE UTF-8 decoding,
@@ -108,6 +144,31 @@ pub async fn stream_chat<FContent, FThink>(
     messages: Vec<OllamaMessage>,
     allow_thinking: bool,
     cancel: CancelSignal,
+    on_content: FContent,
+    on_thinking: FThink,
+) -> Result<OllamaOutput, String>
+where
+    FContent: FnMut(&str) + Send,
+    FThink: FnMut(&str) + Send,
+{
+    stream_chat_with_options(
+        model,
+        messages,
+        allow_thinking,
+        None,
+        cancel,
+        on_content,
+        on_thinking,
+    )
+    .await
+}
+
+pub async fn stream_chat_with_options<FContent, FThink>(
+    model: &str,
+    messages: Vec<OllamaMessage>,
+    allow_thinking: bool,
+    context_window: Option<u32>,
+    cancel: CancelSignal,
     mut on_content: FContent,
     mut on_thinking: FThink,
 ) -> Result<OllamaOutput, String>
@@ -116,12 +177,14 @@ where
     FThink: FnMut(&str) + Send,
 {
     let client = shared_ollama_client()?;
+    let options = clamp_context_window(context_window).map(|num_ctx| OllamaOptions { num_ctx });
 
     let payload = OllamaChatRequest {
         model: model.to_string(),
         messages,
         stream: true,
         think: Some(allow_thinking),
+        options,
     };
 
     let resp = tokio::select! {
@@ -130,6 +193,8 @@ where
             return Ok(OllamaOutput {
                 content: String::new(),
                 thinking: String::new(),
+                eval_tokens: None,
+                tokens_per_sec: None,
             });
         }
         r = client.post("http://127.0.0.1:11434/api/chat").json(&payload).send() => {
@@ -145,6 +210,8 @@ where
     let mut line_buf = ByteLineBuffer::new();
     let mut full_content = String::new();
     let mut full_thinking = String::new();
+    let mut eval_tokens: Option<u64> = None;
+    let mut tokens_per_sec: Option<f32> = None;
 
     while let Some(item) = tokio::select! {
         biased;
@@ -174,9 +241,14 @@ where
                     }
                 }
                 if parsed.done.unwrap_or(false) {
+                    eval_tokens = parsed.eval_count;
+                    tokens_per_sec =
+                        compute_tokens_per_sec(parsed.eval_count, parsed.eval_duration);
                     return Ok(OllamaOutput {
                         content: full_content,
                         thinking: full_thinking,
+                        eval_tokens,
+                        tokens_per_sec,
                     });
                 }
             }
@@ -193,11 +265,17 @@ where
                     }
                 }
             }
+            if parsed.done.unwrap_or(false) {
+                eval_tokens = parsed.eval_count;
+                tokens_per_sec = compute_tokens_per_sec(parsed.eval_count, parsed.eval_duration);
+            }
         }
     }
 
     Ok(OllamaOutput {
         content: full_content,
         thinking: full_thinking,
+        eval_tokens,
+        tokens_per_sec,
     })
 }

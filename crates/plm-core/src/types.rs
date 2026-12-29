@@ -97,6 +97,8 @@ pub struct RunRequest {
     pub auto_build_check_confirmed: bool,
     #[serde(default)]
     pub enabled_mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +266,10 @@ pub enum EngineEvent {
         run_id: String,
         elapsed_ms: u64,
         cancelled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eval_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens_per_sec: Option<f32>,
     },
     RunError {
         run_id: String,

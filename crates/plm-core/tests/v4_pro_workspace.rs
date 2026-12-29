@@ -117,3 +117,20 @@ fn list_workspace_files_reaches_depth_6_and_preview_diff_caps_oversized_existing
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn ollama_clamp_context_window_and_compute_real_tok_per_sec() {
+    use plm_core::ollama::{clamp_context_window, compute_tokens_per_sec};
+
+    assert_eq!(clamp_context_window(Some(512)), Some(2048));
+    assert_eq!(clamp_context_window(Some(16384)), Some(16384));
+    assert_eq!(clamp_context_window(Some(999_999)), Some(65536));
+    assert_eq!(clamp_context_window(None), None);
+
+    // 250 tokens in 5 seconds (5_000_000_000 ns) => 50.0 tok/s
+    let tps = compute_tokens_per_sec(Some(250), Some(5_000_000_000)).expect("tok/s");
+    assert!((tps - 50.0).abs() < 0.01);
+    // Zero duration or zero tokens returns None (never NaN/Inf).
+    assert!(compute_tokens_per_sec(Some(10), Some(0)).is_none());
+    assert!(compute_tokens_per_sec(Some(0), Some(1_000_000_000)).is_none());
+}
