@@ -352,7 +352,7 @@ pub fn list_workspace_files(
         &canonical_root,
         &canonical_root,
         0,
-        3,
+        6,
         max_entries,
         &mut out,
     );
@@ -790,6 +790,12 @@ pub fn preview_workspace_diff(
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err("Refusing to diff symlink.".to_string());
+            }
+            if meta.len() as usize > MAX_READ_BYTES {
+                return Err(format!(
+                    "Existing file exceeds safe diff preview limit ({} KB).",
+                    MAX_READ_BYTES / 1024
+                ));
             }
             let prev = fs::read_to_string(&target)
                 .map_err(|e| format!("Failed to read existing file for diff: {e}"))?;

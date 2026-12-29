@@ -149,6 +149,14 @@ pub struct ProjectEnvironment {
     pub installed_apps: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusSummary {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub dirty_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {

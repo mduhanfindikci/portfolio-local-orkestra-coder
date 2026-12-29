@@ -28,7 +28,30 @@ pub const MAX_ATTACHED_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_ATTACHED_TOTAL_BYTES: usize = 160 * 1024;
 pub const MAX_MCP_TOOLS_IN_PROMPT: usize = 24;
 pub const MAX_MCP_SCHEMA_BYTES: usize = 8 * 1024;
+pub const MAX_PROJECT_RULES_BYTES: usize = 12 * 1024;
 pub const MCP_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Safely loads optional workspace project instructions (`.orkestra/rules.md`, fallback `CLAUDE.md`)
+/// via `read_workspace_file` (rejecting symlinks/traversal) and caps at `MAX_PROJECT_RULES_BYTES`.
+pub fn load_project_rules(workspace: &str) -> Option<(String, String)> {
+    for candidate in [".orkestra/rules.md", "CLAUDE.md"] {
+        if let Ok(raw) = read_workspace_file(workspace, candidate) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut clipped = String::new();
+            for ch in trimmed.chars() {
+                if clipped.len() + ch.len_utf8() > MAX_PROJECT_RULES_BYTES {
+                    break;
+                }
+                clipped.push(ch);
+            }
+            return Some((candidate.to_string(), clipped));
+        }
+    }
+    None
+}
 
 /// Coordinates async pause/resume approvals for mid-run MCP tool calls.
 #[derive(Default)]
@@ -683,6 +706,15 @@ where
         }
         _ => String::new(),
     };
+
+    let rules_banner = req
+        .workspace_path
+        .as_deref()
+        .and_then(load_project_rules)
+        .map(|(src, body)| format!("\n\nPROJECT RULES ({src}):\n{body}\n"))
+        .unwrap_or_default();
+
+    let project_banner = format!("{project_banner}{rules_banner}");
 
     let attached_ctx = req
         .workspace_path

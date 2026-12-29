@@ -1,6 +1,7 @@
 use crate::checkpoint::{safe_join_canonical, validate_workspace_root};
 use crate::discovery::enriched_path;
-use crate::types::ProjectEnvironment;
+use crate::types::{GitStatusSummary, ProjectEnvironment};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -214,4 +215,67 @@ pub fn open_workspace_in_app(
         .map_err(|e| format!("Failed to open '{app_id}' via '{bin}': {e}"))?;
 
     Ok(format!("Opened {app_id}"))
+}
+
+/// Returns `$HOME/Desktop` if it exists (used as default starting folder for Finder picker).
+pub fn desktop_dir() -> Option<String> {
+    let home = env::var("HOME").ok()?;
+    let desktop = PathBuf::from(&home).join("Desktop");
+    if desktop.is_dir() {
+        Some(desktop.to_string_lossy().to_string())
+    } else {
+        Some(home)
+    }
+}
+
+/// Runs a read-only, shell-free `git status --porcelain=v1 --branch` inside the authorized workspace.
+pub fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, String> {
+    let root = validate_workspace_root(workspace)?;
+    let output = match Command::new("git")
+        .args(["status", "--porcelain=v1", "--branch"])
+        .current_dir(&root)
+        .env("PATH", enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Ok(GitStatusSummary::default()),
+    };
+
+    if !output.status.success() {
+        return Ok(GitStatusSummary::default());
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let mut branch: Option<String> = None;
+
+    if let Some(header) = lines.next() {
+        if let Some(rest) = header.strip_prefix("## ") {
+            let clean = rest
+                .strip_prefix("No commits yet on ")
+                .or_else(|| rest.strip_prefix("Initial commit on "))
+                .unwrap_or(rest);
+            let name = clean
+                .split("...")
+                .next()
+                .unwrap_or(clean)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() {
+                branch = Some(name.to_string());
+            }
+        }
+    }
+
+    let dirty_count = lines.filter(|l| !l.trim().is_empty()).count();
+    Ok(GitStatusSummary {
+        is_repo: true,
+        branch,
+        dirty_count,
+    })
 }
