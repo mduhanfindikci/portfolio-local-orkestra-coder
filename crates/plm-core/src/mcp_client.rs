@@ -1,4 +1,4 @@
-use crate::checkpoint::{app_data_dir, atomic_write_bytes};
+use crate::checkpoint::{app_data_dir, atomic_write_bytes_mode};
 use crate::discovery::enriched_path;
 use crate::types::{McpServerConfig, McpServerStatus, McpToolCallResult, McpToolInfo};
 use serde_json::{json, Value};
@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -21,6 +21,17 @@ const MCP_STDERR_RING_BYTES: usize = 128 * 1024;
 const MCP_STDERR_MAX_LINES: usize = 64;
 const MAX_MCP_STDOUT_LINE_BYTES: usize = 1024 * 1024;
 const MAX_MCP_STDERR_LINE_BYTES: usize = 16 * 1024;
+
+static MCP_CONFIG_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+/// Acquires the process-wide lock serializing read-modify-write mutations on `mcp_servers.json`.
+/// Callers must drop this guard before awaiting async operations.
+pub fn lock_mcp_config() -> std::sync::MutexGuard<'static, ()> {
+    MCP_CONFIG_LOCK
+        .get_or_init(|| StdMutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn servers_file_in(data_dir: &Path) -> PathBuf {
     data_dir.join("mcp_servers.json")
@@ -59,7 +70,8 @@ pub fn save_mcp_servers_in(data_dir: &Path, servers: &[McpServerConfig]) -> Resu
     }
     let json = serde_json::to_string_pretty(servers)
         .map_err(|e| format!("Failed to serialize MCP servers: {e}"))?;
-    atomic_write_bytes(&servers_file_in(data_dir), json.as_bytes())
+    // Enforce 0o600 on Unix since mcp_servers.json persists secret env values.
+    atomic_write_bytes_mode(&servers_file_in(data_dir), json.as_bytes(), Some(0o600))
 }
 
 fn validate_server_config(cfg: &McpServerConfig) -> Result<(), String> {
@@ -265,16 +277,9 @@ impl McpConnection {
             .collect()
     }
 
-    async fn shutdown(&self) {
-        self.stdout_task.abort();
+    async fn kill_process_group_only(&self) {
         self.stderr_task.abort();
-        // Wake all waiting RPC callers immediately on shutdown instead of waiting for 30s timeout.
-        {
-            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            map.clear();
-        }
         let mut child = self.child.lock().await;
-        // Kill entire Unix process group so npx/uvx grandchildren are cleaned up without unsafe FFI.
         #[cfg(unix)]
         if let Some(pid) = child.id() {
             let _ = std::process::Command::new("/bin/kill")
@@ -286,6 +291,17 @@ impl McpConnection {
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+
+    async fn shutdown(&self) {
+        self.stdout_task.abort();
+        self.stderr_task.abort();
+        // Wake all waiting RPC callers immediately on shutdown instead of waiting for 30s timeout.
+        {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.clear();
+        }
+        self.kill_process_group_only().await;
     }
 }
 
@@ -379,6 +395,18 @@ impl McpManager {
                 read_bounded_line(&mut reader, MAX_MCP_STDOUT_LINE_BYTES).await
             {
                 if overflowed {
+                    // Fail pending RPC calls immediately instead of hanging until 30s timeout.
+                    let waiters: Vec<oneshot::Sender<Value>> = {
+                        let mut map = pending_reader.lock().unwrap_or_else(|p| p.into_inner());
+                        map.drain().map(|(_, tx)| tx).collect()
+                    };
+                    for tx in waiters {
+                        let _ = tx.send(json!({
+                            "error": {
+                                "message": "MCP server stdout response exceeded 1 MiB safety limit."
+                            }
+                        }));
+                    }
                     continue;
                 }
                 let trimmed = line.trim();
@@ -398,17 +426,24 @@ impl McpManager {
                     }
                 }
             }
-            // Drop remaining waiters and prune crashed server from live connections on EOF.
+            // Drop remaining waiters, prune crashed server, and clean up process-group grandchildren.
             {
                 let mut map = pending_reader.lock().unwrap_or_else(|p| p.into_inner());
                 map.clear();
             }
-            let mut guard = conns_for_eof.lock().await;
-            if guard
-                .get(&server_id_eof)
-                .is_some_and(|entry| entry.generation == my_gen)
-            {
-                guard.remove(&server_id_eof);
+            let removed = {
+                let mut guard = conns_for_eof.lock().await;
+                if guard
+                    .get(&server_id_eof)
+                    .is_some_and(|entry| entry.generation == my_gen)
+                {
+                    guard.remove(&server_id_eof)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = removed {
+                entry.conn.kill_process_group_only().await;
             }
         });
 

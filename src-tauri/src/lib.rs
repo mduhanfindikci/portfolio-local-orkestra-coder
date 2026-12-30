@@ -1,14 +1,14 @@
 use plm_core::checkpoint::{
-    apply_batch_with_checkpoints, apply_file_with_checkpoint, list_checkpoints,
-    list_workspace_files, preview_workspace_diff, read_workspace_file, undo_batch_checkpoints,
-    undo_checkpoint, validate_workspace_root,
+    apply_batch_with_checkpoints, apply_file_with_checkpoint, list_checkpoints_for_workspace,
+    list_workspace_files, preview_workspace_diff, read_workspace_file,
+    undo_batch_checkpoints_for_workspace, undo_checkpoint_for_workspace, validate_workspace_root,
 };
 use plm_core::cli_runner::CancelSignal;
 use plm_core::desktop_bridge::{
     desktop_dir, detect_git_status, detect_project_environment, open_workspace_in_app,
 };
 use plm_core::discovery::discover_system_cached;
-use plm_core::mcp_client::{load_mcp_servers, save_mcp_servers, McpManager};
+use plm_core::mcp_client::{load_mcp_servers, lock_mcp_config, save_mcp_servers, McpManager};
 use plm_core::memory::{
     load_recent_workspaces, load_sessions_json, record_recent_workspace, save_sessions_json,
 };
@@ -48,6 +48,17 @@ impl Default for AppState {
     }
 }
 
+fn current_authorized_workspace(state: &State<'_, AppState>) -> Result<String, String> {
+    let guard = state
+        .authorized_workspace
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match guard.as_ref() {
+        Some(auth) => Ok(auth.to_string_lossy().to_string()),
+        None => Err("No workspace is authorized yet. Call set_workspace first.".to_string()),
+    }
+}
+
 fn require_authorized_workspace(
     state: &State<'_, AppState>,
     requested: &str,
@@ -64,6 +75,18 @@ fn require_authorized_workspace(
             auth.display()
         )),
         None => Err("No workspace is authorized yet. Call set_workspace first.".to_string()),
+    }
+}
+
+struct ActiveRunGuard<'a> {
+    runs: &'a Mutex<HashMap<String, CancelSignal>>,
+    key: String,
+}
+
+impl<'a> Drop for ActiveRunGuard<'a> {
+    fn drop(&mut self) {
+        let mut map = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&self.key);
     }
 }
 
@@ -128,7 +151,19 @@ async fn cmd_verify_workspace(
         );
     }
     let auth = require_authorized_workspace(&state, &workspace)?;
-    verify_workspace_project(&auth, CancelSignal::new()).await
+    let cancel = CancelSignal::new();
+    {
+        let mut map = state.active_runs.lock().unwrap_or_else(|p| p.into_inner());
+        if map.contains_key("verify") {
+            return Err("A workspace Build Check is already running.".to_string());
+        }
+        map.insert("verify".to_string(), cancel.clone());
+    }
+    let _guard = ActiveRunGuard {
+        runs: &state.active_runs,
+        key: "verify".to_string(),
+    };
+    verify_workspace_project(&auth, cancel).await
 }
 
 #[tauri::command]
@@ -322,18 +357,26 @@ fn cmd_apply_batch_files(
 }
 
 #[tauri::command]
-fn cmd_list_checkpoints() -> Vec<CheckpointRecord> {
-    list_checkpoints()
+fn cmd_list_checkpoints(state: State<'_, AppState>) -> Vec<CheckpointRecord> {
+    let Ok(auth) = current_authorized_workspace(&state) else {
+        return vec![];
+    };
+    list_checkpoints_for_workspace(&auth).unwrap_or_default()
 }
 
 #[tauri::command]
-fn cmd_undo_checkpoint(checkpoint_id: String) -> Result<String, String> {
-    undo_checkpoint(&checkpoint_id)
+fn cmd_undo_checkpoint(
+    state: State<'_, AppState>,
+    checkpoint_id: String,
+) -> Result<String, String> {
+    let auth = current_authorized_workspace(&state)?;
+    undo_checkpoint_for_workspace(&auth, &checkpoint_id)
 }
 
 #[tauri::command]
-fn cmd_undo_batch(batch_id: String) -> Result<Vec<String>, String> {
-    undo_batch_checkpoints(&batch_id)
+fn cmd_undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<Vec<String>, String> {
+    let auth = current_authorized_workspace(&state)?;
+    undo_batch_checkpoints_for_workspace(&auth, &batch_id)
 }
 
 #[tauri::command]
@@ -375,31 +418,36 @@ async fn cmd_save_mcp_server(
     state: State<'_, AppState>,
     mut server: McpServerConfig,
 ) -> Result<Vec<McpServerConfig>, String> {
-    let mut list = load_mcp_servers();
-    let mut config_changed = false;
+    let (list, config_changed) = {
+        let _cfg_guard = lock_mcp_config();
+        let mut list = load_mcp_servers();
+        let mut config_changed = false;
 
-    if let Some(existing) = list.iter_mut().find(|s| s.id == server.id) {
-        // Restore masked env placeholders cleanly from existing persisted secrets.
-        for (k, v) in server.env.iter_mut() {
-            if v == "***" {
-                if let Some(orig) = existing.env.get(k) {
-                    *v = orig.clone();
+        if let Some(existing) = list.iter_mut().find(|s| s.id == server.id) {
+            // Restore masked env placeholders cleanly from existing persisted secrets.
+            for (k, v) in server.env.iter_mut() {
+                if v == "***" {
+                    if let Some(orig) = existing.env.get(k) {
+                        *v = orig.clone();
+                    }
                 }
             }
+            config_changed = existing.command != server.command
+                || existing.args != server.args
+                || existing.env != server.env;
+            if config_changed {
+                // Security: changing command/args/env MUST invalidate prior auto-approvals!
+                server.auto_approved_tools.clear();
+            }
+            *existing = server.clone();
+        } else {
+            list.push(server.clone());
         }
-        config_changed = existing.command != server.command
-            || existing.args != server.args
-            || existing.env != server.env;
-        if config_changed {
-            // Security: changing command/args/env MUST invalidate prior auto-approvals!
-            server.auto_approved_tools.clear();
-        }
-        *existing = server.clone();
-    } else {
-        list.push(server.clone());
-    }
 
-    save_mcp_servers(&list)?;
+        save_mcp_servers(&list)?;
+        (list, config_changed)
+    };
+
     if config_changed {
         state.mcp.disconnect(&server.id).await;
     }
@@ -412,9 +460,13 @@ async fn cmd_delete_mcp_server(
     server_id: String,
 ) -> Result<Vec<McpServerConfig>, String> {
     state.mcp.disconnect(&server_id).await;
-    let mut list = load_mcp_servers();
-    list.retain(|s| s.id != server_id);
-    save_mcp_servers(&list)?;
+    let list = {
+        let _cfg_guard = lock_mcp_config();
+        let mut list = load_mcp_servers();
+        list.retain(|s| s.id != server_id);
+        save_mcp_servers(&list)?;
+        list
+    };
     Ok(list.into_iter().map(mask_server_env).collect())
 }
 

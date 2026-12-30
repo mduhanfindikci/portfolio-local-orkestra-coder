@@ -1,6 +1,6 @@
 use crate::checkpoint::{
-    apply_batch_with_checkpoints, list_workspace_files, read_workspace_file,
-    validate_workspace_root,
+    apply_batch_with_checkpoints, list_workspace_files, list_workspace_subdir_files,
+    read_workspace_file, validate_workspace_root,
 };
 use crate::cli_runner::{run_command_streaming, run_local_cli, CancelSignal};
 use crate::desktop_bridge::detect_project_environment;
@@ -14,7 +14,7 @@ use crate::types::{
 };
 use chrono::Local;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -274,9 +274,48 @@ fn format_recent_context(history: &[ChatHistoryItem]) -> String {
 }
 
 const MAX_COMPACT_MAP_BYTES: usize = 2_500;
+const MAX_COMPACT_MAP_DIRS: usize = 12;
+const MAX_COMPACT_MAP_ENTRIES: usize = 40;
 const MAX_OVERVIEW_TREE_BYTES: usize = 6_144;
+const MAX_OVERVIEW_TREE_DIRS: usize = 40;
+const MAX_OVERVIEW_TREE_ENTRIES: usize = 160;
+const MAX_SUBFOLDER_LISTING_DIRS: usize = 20;
+const MAX_SUBFOLDER_LISTING_ENTRIES: usize = 80;
 const MAX_OVERVIEW_KEY_FILE_BYTES: usize = 12 * 1024;
 const MAX_OVERVIEW_KEY_FILES: usize = 6;
+const MAX_HISTORY_MSG_CHARS: usize = 2_000;
+const ATTACH_TRUNC_NOTE: &str = "\n[...truncated]";
+
+/// Computes a safe attached-context byte budget scaled to the requested Ollama `num_ctx`
+/// so local 8K models are not silently truncated by oversized workspace attachments.
+pub fn attached_context_budget(context_window: Option<u32>) -> usize {
+    match context_window {
+        None => 48 * 1024,
+        Some(ctx) if ctx <= 8_192 => 24 * 1024,
+        Some(ctx) if ctx <= 16_384 => 64 * 1024,
+        Some(_) => 140 * 1024,
+    }
+}
+
+/// Formats workspace banner + attached context BEFORE the user's request so Ollama
+/// left-truncation on context overflow never evicts the active user prompt first.
+pub fn format_prompt_with_context(prompt: &str, banner: &str, attached_ctx: &str) -> String {
+    if banner.is_empty() && attached_ctx.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{banner}{attached_ctx}\n\nUSER REQUEST:\n{prompt}")
+    }
+}
+
+fn truncate_history_content(content: &str) -> String {
+    let mut chars = content.chars();
+    let head: String = chars.by_ref().take(MAX_HISTORY_MSG_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}\n[...truncated]")
+    } else {
+        head
+    }
+}
 
 const KEY_PROJECT_FILES: &[&str] = &[
     "README.md",
@@ -291,35 +330,94 @@ const KEY_PROJECT_FILES: &[&str] = &[
     "index.html",
 ];
 
+fn normalize_attached_rel_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+fn select_balanced_tree_entries(
+    entries: &[crate::types::WorkspaceFileEntry],
+    max_dirs: usize,
+    max_total: usize,
+) -> Vec<&crate::types::WorkspaceFileEntry> {
+    let dirs: Vec<_> = entries.iter().filter(|e| e.is_dir).collect();
+    let files: Vec<_> = entries.iter().filter(|e| !e.is_dir).collect();
+
+    // Reserve directory slots up to `max_dirs`, leaving the majority for actual files;
+    // if files are fewer than the remaining budget, allow extra directories up to `max_total`.
+    let file_target = max_total.saturating_sub(max_dirs.min(dirs.len()));
+    let file_take = files.len().min(file_target);
+    let dir_take = dirs.len().min(max_total.saturating_sub(file_take));
+
+    let mut selected: Vec<&crate::types::WorkspaceFileEntry> =
+        Vec::with_capacity(dir_take + file_take);
+    selected.extend(dirs.into_iter().take(dir_take));
+    selected.extend(files.into_iter().take(file_take));
+    selected.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    selected
+}
+
 fn append_clipped_section(
     out: &mut String,
     total_bytes: &mut usize,
+    max_total_bytes: usize,
     header: &str,
     body: &str,
     max_chunk_bytes: usize,
-) {
-    if *total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
-        return;
+) -> bool {
+    let overhead = header.len() + 1;
+    if total_bytes.saturating_add(overhead) >= max_total_bytes {
+        return false;
     }
-    let mut clipped = String::new();
-    for ch in body.chars() {
-        let next_len = clipped.len() + ch.len_utf8();
-        if next_len > max_chunk_bytes || *total_bytes + next_len > MAX_ATTACHED_TOTAL_BYTES {
-            break;
+    let remaining_total = max_total_bytes.saturating_sub(*total_bytes + overhead);
+    let budget = max_chunk_bytes.min(remaining_total);
+    if budget == 0 {
+        return false;
+    }
+
+    let (clipped, was_truncated) = if body.len() <= budget {
+        (body.to_string(), false)
+    } else {
+        let note_budget = budget.saturating_sub(ATTACH_TRUNC_NOTE.len());
+        let mut s = String::new();
+        for ch in body.chars() {
+            let next_len = s.len() + ch.len_utf8();
+            if next_len > note_budget {
+                break;
+            }
+            s.push(ch);
         }
-        clipped.push(ch);
-    }
+        if s.is_empty() {
+            // Budget too tiny for the truncation note; take whatever fits on char boundary.
+            for ch in body.chars() {
+                if s.len() + ch.len_utf8() > budget {
+                    break;
+                }
+                s.push(ch);
+            }
+            (s, false)
+        } else {
+            s.push_str(ATTACH_TRUNC_NOTE);
+            (s, true)
+        }
+    };
+
     if clipped.is_empty() {
-        return;
+        return false;
     }
-    *total_bytes += clipped.len();
+    let _ = was_truncated;
+    *total_bytes = total_bytes.saturating_add(overhead + clipped.len());
     out.push_str(header);
     out.push_str(&clipped);
     out.push('\n');
+    true
 }
 
 fn is_safe_subfolder_prefix(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches("./");
+    let trimmed = normalize_attached_rel_path(raw);
     let no_slash = trimmed.trim_end_matches('/');
     if no_slash.is_empty()
         || no_slash.contains('\0')
@@ -336,8 +434,8 @@ fn is_safe_subfolder_prefix(raw: &str) -> Option<String> {
     Some(format!("{no_slash}/"))
 }
 
-/// Builds a lightweight bounded file map (max ~2.5 KB, 40 entries) automatically included
-/// whenever a workspace is authorized so models immediately see the folder layout.
+/// Builds a lightweight bounded file map (max ~2.5 KB, 40 entries with separate dir/file budgets)
+/// automatically included whenever a workspace is authorized so models see both folders and files.
 pub fn build_compact_workspace_map(workspace: &str) -> String {
     let Ok(entries) = list_workspace_files(workspace, 120) else {
         return String::new();
@@ -345,9 +443,11 @@ pub fn build_compact_workspace_map(workspace: &str) -> String {
     if entries.is_empty() {
         return String::new();
     }
+    let balanced =
+        select_balanced_tree_entries(&entries, MAX_COMPACT_MAP_DIRS, MAX_COMPACT_MAP_ENTRIES);
     let mut lines = Vec::new();
     let mut bytes = 0usize;
-    for entry in entries.iter().take(40) {
+    for entry in balanced {
         let line = if entry.is_dir {
             format!("  {}/", entry.rel_path)
         } else {
@@ -374,29 +474,54 @@ pub fn build_compact_workspace_map(workspace: &str) -> String {
     )
 }
 
-/// Reads up to `MAX_ATTACHED_FILES` authorized workspace targets safely for prompt context:
-/// - `"@workspace"` attaches the full project directory tree (up to 160 paths) + up to 6 key files
-/// - `"subfolder/"` attaches the directory listing + up to 6 readable files inside that subfolder
+/// Reads up to `MAX_ATTACHED_FILES` authorized workspace targets safely for prompt context
+/// using the default `MAX_ATTACHED_TOTAL_BYTES` budget:
+/// - `"@workspace"` attaches the project directory tree (balanced dirs + files) + up to 6 readable key files
+/// - `"subfolder/"` walks that subfolder directly + attaches up to 6 readable files inside it
 /// - `"path/to/file"` attaches that individual file
 pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
-    if workspace.trim().is_empty() || rel_paths.is_empty() {
+    load_attached_context_with_budget(workspace, rel_paths, MAX_ATTACHED_TOTAL_BYTES)
+}
+
+/// Same as `load_attached_context`, bounded strictly by `max_total_bytes` (scaled to `num_ctx`)
+/// with cross-target path deduplication and skipping of binary/oversized files.
+pub fn load_attached_context_with_budget(
+    workspace: &str,
+    rel_paths: &[String],
+    max_total_bytes: usize,
+) -> String {
+    if workspace.trim().is_empty() || rel_paths.is_empty() || max_total_bytes == 0 {
         return String::new();
     }
     if validate_workspace_root(workspace).is_err() {
         return String::new();
     }
+    let cap = max_total_bytes.min(MAX_ATTACHED_TOTAL_BYTES);
     let mut out = String::new();
     let mut total_bytes = 0usize;
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
 
     for rel in rel_paths.iter().take(MAX_ATTACHED_FILES) {
+        if total_bytes >= cap {
+            break;
+        }
         let trimmed = rel.trim();
         if trimmed == "@workspace" {
+            if !seen_targets.insert("@workspace".to_string()) {
+                continue;
+            }
             let Ok(entries) = list_workspace_files(workspace, 250) else {
                 continue;
             };
+            let balanced = select_balanced_tree_entries(
+                &entries,
+                MAX_OVERVIEW_TREE_DIRS,
+                MAX_OVERVIEW_TREE_ENTRIES,
+            );
             let mut tree_lines = Vec::new();
             let mut tree_bytes = 0usize;
-            for entry in entries.iter().take(160) {
+            for entry in balanced {
                 let line = if entry.is_dir {
                     format!("{}/", entry.rel_path)
                 } else {
@@ -412,41 +537,46 @@ pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
                 append_clipped_section(
                     &mut out,
                     &mut total_bytes,
+                    cap,
                     "\n--- WORKSPACE TREE (@workspace) ---\n",
                     &tree_lines.join("\n"),
                     MAX_OVERVIEW_TREE_BYTES,
                 );
             }
 
-            // Pick up to 6 key manifest/entry files first, then fallback to first readable text files.
+            // Order key manifests first, then all remaining non-dir files, skipping binary/oversized
+            // entries without wasting the 6-readable-file budget.
             let mut key_candidates: Vec<String> = Vec::new();
             for &preferred in KEY_PROJECT_FILES {
                 if entries.iter().any(|e| !e.is_dir && e.rel_path == preferred) {
                     key_candidates.push(preferred.to_string());
                 }
             }
-            if key_candidates.len() < MAX_OVERVIEW_KEY_FILES {
-                for entry in entries.iter().filter(|e| !e.is_dir) {
-                    if key_candidates.len() >= MAX_OVERVIEW_KEY_FILES {
-                        break;
-                    }
-                    if !key_candidates.contains(&entry.rel_path) {
-                        key_candidates.push(entry.rel_path.clone());
-                    }
+            for entry in entries.iter().filter(|e| !e.is_dir) {
+                if !key_candidates.contains(&entry.rel_path) {
+                    key_candidates.push(entry.rel_path.clone());
                 }
             }
-            for key_rel in key_candidates.into_iter().take(MAX_OVERVIEW_KEY_FILES) {
+            let mut loaded_files = 0usize;
+            for key_rel in key_candidates {
+                if loaded_files >= MAX_OVERVIEW_KEY_FILES || total_bytes >= cap {
+                    break;
+                }
+                if seen_files.contains(&key_rel) {
+                    continue;
+                }
                 if let Ok(content) = read_workspace_file(workspace, &key_rel) {
-                    append_clipped_section(
+                    if append_clipped_section(
                         &mut out,
                         &mut total_bytes,
+                        cap,
                         &format!("\n--- WORKSPACE KEY FILE: {key_rel} ---\n"),
                         &content,
                         MAX_OVERVIEW_KEY_FILE_BYTES,
-                    );
-                }
-                if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
-                    break;
+                    ) {
+                        seen_files.insert(key_rel);
+                        loaded_files += 1;
+                    }
                 }
             }
             continue;
@@ -456,19 +586,23 @@ pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
             let Some(prefix) = is_safe_subfolder_prefix(trimmed) else {
                 continue;
             };
-            let Ok(entries) = list_workspace_files(workspace, 500) else {
+            if !seen_targets.insert(prefix.clone()) {
+                continue;
+            }
+            let rel_dir = prefix.trim_end_matches('/');
+            let Ok(matched) = list_workspace_subdir_files(workspace, rel_dir, 200) else {
                 continue;
             };
-            let matched: Vec<_> = entries
-                .iter()
-                .filter(|e| e.rel_path.starts_with(&prefix))
-                .collect();
             if matched.is_empty() {
                 continue;
             }
-            let listing: Vec<String> = matched
-                .iter()
-                .take(80)
+            let balanced = select_balanced_tree_entries(
+                &matched,
+                MAX_SUBFOLDER_LISTING_DIRS,
+                MAX_SUBFOLDER_LISTING_ENTRIES,
+            );
+            let listing: Vec<String> = balanced
+                .into_iter()
                 .map(|e| {
                     if e.is_dir {
                         format!("{}/", e.rel_path)
@@ -480,43 +614,52 @@ pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
             append_clipped_section(
                 &mut out,
                 &mut total_bytes,
+                cap,
                 &format!("\n--- ATTACHED FOLDER: {prefix} ---\n"),
                 &listing.join("\n"),
                 MAX_OVERVIEW_TREE_BYTES,
             );
-            for file_entry in matched
-                .into_iter()
-                .filter(|e| !e.is_dir)
-                .take(MAX_OVERVIEW_KEY_FILES)
-            {
+            let mut loaded_files = 0usize;
+            for file_entry in matched.into_iter().filter(|e| !e.is_dir) {
+                if loaded_files >= MAX_OVERVIEW_KEY_FILES || total_bytes >= cap {
+                    break;
+                }
+                if seen_files.contains(&file_entry.rel_path) {
+                    continue;
+                }
                 if let Ok(content) = read_workspace_file(workspace, &file_entry.rel_path) {
-                    append_clipped_section(
+                    if append_clipped_section(
                         &mut out,
                         &mut total_bytes,
+                        cap,
                         &format!("\n--- FOLDER FILE: {} ---\n", file_entry.rel_path),
                         &content,
                         MAX_OVERVIEW_KEY_FILE_BYTES,
-                    );
-                }
-                if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
-                    break;
+                    ) {
+                        seen_files.insert(file_entry.rel_path);
+                        loaded_files += 1;
+                    }
                 }
             }
             continue;
         }
 
-        let Ok(content) = read_workspace_file(workspace, trimmed) else {
+        let norm = normalize_attached_rel_path(trimmed);
+        if norm.is_empty() || seen_files.contains(&norm) {
+            continue;
+        }
+        let Ok(content) = read_workspace_file(workspace, &norm) else {
             continue;
         };
-        append_clipped_section(
+        if append_clipped_section(
             &mut out,
             &mut total_bytes,
-            &format!("\n--- ATTACHED FILE: {trimmed} ---\n"),
+            cap,
+            &format!("\n--- ATTACHED FILE: {norm} ---\n"),
             &content,
             MAX_ATTACHED_FILE_BYTES,
-        );
-        if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
-            break;
+        ) {
+            seen_files.insert(norm);
         }
     }
 
@@ -948,12 +1091,19 @@ where
         _ => String::new(),
     };
 
-    let has_whole_workspace_attached = req.attached_files.iter().any(|f| f.trim() == "@workspace");
+    let has_whole_workspace_attached = req
+        .attached_files
+        .iter()
+        .take(MAX_ATTACHED_FILES)
+        .any(|f| f.trim() == "@workspace");
+    let raw_compact_map = req
+        .workspace_path
+        .as_deref()
+        .map(build_compact_workspace_map)
+        .unwrap_or_default();
+    let critic_banner = format!("{project_banner}{raw_compact_map}");
     let compact_map = if !has_whole_workspace_attached {
-        req.workspace_path
-            .as_deref()
-            .map(build_compact_workspace_map)
-            .unwrap_or_default()
+        raw_compact_map
     } else {
         String::new()
     };
@@ -965,10 +1115,11 @@ where
         None,
     );
 
+    let attach_budget = attached_context_budget(req.context_window);
     let attached_ctx = req
         .workspace_path
         .as_deref()
-        .map(|ws| load_attached_context(ws, &req.attached_files))
+        .map(|ws| load_attached_context_with_budget(ws, &req.attached_files, attach_budget))
         .unwrap_or_default();
 
     // Handle direct CLI agent override ONLY when stage_models.builder is not separately configured
@@ -1004,10 +1155,9 @@ where
                     loaded_rules.as_ref().map(|(s, b)| (s.as_str(), b.as_str())),
                     Some(pref),
                 );
-                let cli_prompt = format!(
-                    "{}{}{}{}",
-                    req.prompt, project_banner, cli_rules, attached_ctx
-                );
+                let cli_context = format!("{project_banner}{cli_rules}");
+                let cli_prompt =
+                    format_prompt_with_context(&req.prompt, &cli_context, &attached_ctx);
                 let emit_clone = emit.clone();
                 let run_id_clone = req.run_id.clone();
                 let res = run_local_cli(
@@ -1184,12 +1334,12 @@ where
         for h in req.history.iter().rev().take(6).rev() {
             msgs.push(OllamaMessage {
                 role: h.role.clone(),
-                content: h.content.clone(),
+                content: truncate_history_content(&h.content),
             });
         }
         msgs.push(OllamaMessage {
             role: "user".to_string(),
-            content: format!("{}{}{}", req.prompt, project_banner, attached_ctx),
+            content: format_prompt_with_context(&req.prompt, &project_banner, &attached_ctx),
         });
 
         let emit_c = emit.clone();
@@ -1323,8 +1473,9 @@ where
         OllamaMessage {
             role: "user".to_string(),
             content: format!(
-                "{}{}{}{}",
-                req.prompt, project_banner, attached_ctx, recent_ctx
+                "{}{}",
+                format_prompt_with_context(&req.prompt, &project_banner, &attached_ctx),
+                recent_ctx
             ),
         },
     ];
@@ -1403,6 +1554,16 @@ where
         )
         .await?;
         telemetry.record(&synth);
+        if cancel.is_cancelled() {
+            emit(EngineEvent::RunFinished {
+                run_id: req.run_id.clone(),
+                elapsed_ms: run_start.elapsed().as_millis() as u64,
+                cancelled: true,
+                eval_tokens: None,
+                tokens_per_sec: None,
+            });
+            return Ok(String::new());
+        }
         plan_content = synth.content;
     }
 
@@ -1479,8 +1640,8 @@ where
         OllamaMessage {
             role: "user".to_string(),
             content: format!(
-                "REQUEST:\n{}{}{}{}\n\nPLANNER DRAFT:\n{}",
-                req.prompt, project_banner, attached_ctx, recent_ctx, plan_content
+                "{}{}\n\nUSER REQUEST:\n{}\n\nPLANNER DRAFT:\n{}",
+                critic_banner, recent_ctx, req.prompt, plan_content
             ),
         },
     ];
@@ -1587,9 +1748,12 @@ where
             loaded_rules.as_ref().map(|(s, b)| (s.as_str(), b.as_str())),
             Some(&builder_model),
         );
+        let cli_context = format!("{project_banner}{cli_rules}");
         let cli_brief = format!(
-            "USER REQUEST:\n{}{}{}{}\n\n[LOCAL PLANNER]:\n{}\n\n[LOCAL CRITIC]:\n{}\n\nImplement the solution cleanly.",
-            req.prompt, project_banner, cli_rules, attached_ctx, plan_content, critic_out.content
+            "{}\n\n[LOCAL PLANNER]:\n{}\n\n[LOCAL CRITIC]:\n{}\n\nImplement the solution cleanly.",
+            format_prompt_with_context(&req.prompt, &cli_context, &attached_ctx),
+            plan_content,
+            critic_out.content
         );
         let emit_c = emit.clone();
         let run_id_c = req.run_id.clone();
@@ -1675,14 +1839,17 @@ where
             for h in req.history.iter().rev().take(4).rev() {
                 build_msgs.push(OllamaMessage {
                     role: h.role.clone(),
-                    content: h.content.clone(),
+                    content: truncate_history_content(&h.content),
                 });
             }
             build_msgs.push(OllamaMessage {
                 role: "user".to_string(),
                 content: format!(
-                    "USER REQUEST:\n{}{}{}\n\n[BACKGROUND PLANNER]:\n{}\n\n[BACKGROUND CRITIC NOTES]:\n{}{}\n\nWrite the clean final response directly for the user.",
-                    req.prompt, project_banner, attached_ctx, plan_content, critic_out.content, feedback_notes
+                    "{}\n\n[BACKGROUND PLANNER]:\n{}\n\n[BACKGROUND CRITIC NOTES]:\n{}{}\n\nWrite the clean final response directly for the user.",
+                    format_prompt_with_context(&req.prompt, &project_banner, &attached_ctx),
+                    plan_content,
+                    critic_out.content,
+                    feedback_notes
                 ),
             });
 
@@ -1776,7 +1943,14 @@ where
                 )
                 .await?;
                 telemetry.record(&synth);
+                if cancel.is_cancelled() {
+                    break;
+                }
                 turn_content = synth.content;
+            }
+
+            if cancel.is_cancelled() {
+                break;
             }
 
             if !streamed_live && !turn_content.is_empty() {
@@ -1853,6 +2027,9 @@ where
                 )
                 .await?;
                 telemetry.record(&rev);
+                if cancel.is_cancelled() {
+                    break;
+                }
                 if rev.content.trim().to_uppercase().starts_with("FIX:") {
                     emit(EngineEvent::AgentHandoff {
                         run_id: req.run_id.clone(),

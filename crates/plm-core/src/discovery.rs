@@ -217,17 +217,17 @@ pub async fn discover_system_cached(
         let cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
         if let Some((ts, mut snap)) = cache.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             if ts.elapsed() < DISCOVERY_CACHE_TTL {
-                if let Some(ws) = workspace_override {
-                    snap.workspace_path = ws;
-                }
+                snap.workspace_path = workspace_override.unwrap_or_default();
                 return snap;
             }
         }
     }
 
     let snap = discover_system(workspace_override).await;
+    let mut cached = snap.clone();
+    cached.workspace_path.clear();
     let cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
-    *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), snap.clone()));
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), cached));
     snap
 }
 

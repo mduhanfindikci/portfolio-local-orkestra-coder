@@ -16,7 +16,7 @@ pub fn shared_ollama_client() -> Result<&'static reqwest::Client, String> {
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(180))
+        .read_timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let _ = OLLAMA_HTTP_CLIENT.set(client);
@@ -272,7 +272,14 @@ where
     };
 
     if !resp.status().is_success() {
-        return Err(format!("Ollama returned HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.trim().chars().take(300).collect();
+        return if snippet.is_empty() {
+            Err(format!("Ollama returned HTTP {status}"))
+        } else {
+            Err(format!("Ollama returned HTTP {status}: {snippet}"))
+        };
     }
 
     let mut stream = resp.bytes_stream();
@@ -328,6 +335,12 @@ where
     if !cancel.is_cancelled() {
         if let Some(tail) = line_buf.flush_remaining() {
             if let Some(parsed) = parse_stream_chunk_line(&tail) {
+                if let Some(th) = parsed.thinking {
+                    if !th.is_empty() {
+                        full_thinking.push_str(&th);
+                        on_thinking(&th);
+                    }
+                }
                 if let Some(ct) = parsed.content {
                     if !ct.is_empty() {
                         full_content.push_str(&ct);

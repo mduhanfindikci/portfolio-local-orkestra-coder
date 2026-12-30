@@ -1,8 +1,9 @@
-use crate::checkpoint::{app_data_dir, atomic_write_bytes, validate_workspace_root};
+use crate::checkpoint::{
+    app_data_dir, atomic_write_bytes, read_regular_nofollow_bounded, validate_workspace_root,
+};
 use chrono::Utc;
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -11,9 +12,17 @@ const MAX_RECENT_WORKSPACES: usize = 10;
 const MAX_RECENT_BYTES: usize = 64 * 1024;
 
 static RECENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SESSIONS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn lock_recents() -> std::sync::MutexGuard<'static, ()> {
     RECENT_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_sessions() -> std::sync::MutexGuard<'static, ()> {
+    SESSIONS_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -27,12 +36,15 @@ pub fn load_sessions_json() -> String {
 }
 
 pub fn load_sessions_json_in(data_dir: &Path) -> String {
+    let _guard = lock_sessions();
     let file = data_dir.join("sessions.json");
-    let Ok(raw) = fs::read_to_string(&file) else {
+    let Ok(Some(bytes)) = read_regular_nofollow_bounded(&file, MAX_SESSIONS_BYTES) else {
         return "[]".to_string();
     };
-    if serde_json::from_str::<serde_json::Value>(&raw).is_ok() {
-        return raw;
+    if let Ok(raw) = String::from_utf8(bytes) {
+        if serde_json::from_str::<serde_json::Value>(&raw).is_ok() {
+            return raw;
+        }
     }
     // Preserve corrupted file instead of silently overwriting user history on next save.
     let backup = data_dir.join(format!(
@@ -54,6 +66,7 @@ pub fn save_sessions_json_in(data_dir: &Path, payload: &str) -> Result<(), Strin
     }
     serde_json::from_str::<serde_json::Value>(payload)
         .map_err(|e| format!("Refusing to save invalid JSON sessions: {e}"))?;
+    let _guard = lock_sessions();
     atomic_write_bytes(&data_dir.join("sessions.json"), payload.as_bytes())
 }
 
@@ -66,24 +79,12 @@ pub fn load_recent_workspaces() -> Vec<String> {
 
 fn load_recent_workspaces_unlocked(data_dir: &Path) -> Vec<String> {
     let file_path = data_dir.join("recent_workspaces.json");
-    let Ok(meta) = fs::symlink_metadata(&file_path) else {
+    let Ok(Some(bytes)) = read_regular_nofollow_bounded(&file_path, MAX_RECENT_BYTES) else {
         return vec![];
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_RECENT_BYTES {
-        return vec![];
-    }
-    let Ok(file) = File::open(&file_path) else {
+    let Ok(raw) = String::from_utf8(bytes) else {
         return vec![];
     };
-    let mut raw = String::new();
-    if file
-        .take((MAX_RECENT_BYTES + 1) as u64)
-        .read_to_string(&mut raw)
-        .is_err()
-        || raw.len() > MAX_RECENT_BYTES
-    {
-        return vec![];
-    }
     let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
     let mut seen = HashSet::new();
     let mut deduped = Vec::new();

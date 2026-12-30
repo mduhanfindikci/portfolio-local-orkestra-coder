@@ -1,11 +1,11 @@
 use crate::types::{BatchApplyItem, CheckpointRecord, FileDiffPreview, WorkspaceFileEntry};
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
@@ -177,19 +177,7 @@ pub fn validate_workspace_root(workspace: &str) -> Result<PathBuf, String> {
     let canonical =
         fs::canonicalize(raw).map_err(|e| format!("Failed to canonicalize workspace path: {e}"))?;
 
-    let forbidden_exact: &[&str] = &[
-        "/",
-        "/System",
-        "/Library",
-        "/etc",
-        "/private",
-        "/private/etc",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/var",
-        "/private/var",
-    ];
+    let forbidden_exact: &[&str] = &["/", "/private", "/var", "/private/var"];
     let canon_str = canonical.to_string_lossy();
     for bad in forbidden_exact {
         if canon_str == *bad {
@@ -199,9 +187,42 @@ pub fn validate_workspace_root(workspace: &str) -> Result<PathBuf, String> {
         }
     }
 
+    let forbidden_subtrees: &[&str] = &[
+        "/System",
+        "/Library",
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+    ];
+    for bad in forbidden_subtrees {
+        let bad_path = Path::new(bad);
+        if canonical == bad_path || canonical.starts_with(bad_path) {
+            return Err(format!(
+                "System directory '{}' cannot be used as a workspace.",
+                canonical.display()
+            ));
+        }
+    }
+
     if let Ok(home) = env::var("HOME") {
         if let Ok(canon_home) = fs::canonicalize(&home) {
-            for secret in [".ssh", ".gnupg", ".aws", ".kube", "Library/Keychains"] {
+            if canonical == canon_home {
+                return Err(
+                    "Home directory cannot be used directly as a workspace; choose a project subfolder."
+                        .to_string(),
+                );
+            }
+            for secret in [
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".kube",
+                "Library/Keychains",
+                "Library/Application Support/PortfolioLocalOrkestraCoder",
+                "Library/Application Support/PortfolioLocalManager",
+            ] {
                 let forbidden_secret = canon_home.join(secret);
                 if canonical == forbidden_secret || canonical.starts_with(&forbidden_secret) {
                     return Err(format!(
@@ -209,11 +230,62 @@ pub fn validate_workspace_root(workspace: &str) -> Result<PathBuf, String> {
                         forbidden_secret.display()
                     ));
                 }
+                if let Ok(canon_secret) = fs::canonicalize(&forbidden_secret) {
+                    if canonical == canon_secret || canonical.starts_with(&canon_secret) {
+                        return Err(format!(
+                            "Sensitive directory '{}' cannot be used as a workspace.",
+                            canon_secret.display()
+                        ));
+                    }
+                }
             }
         }
     }
 
     Ok(canonical)
+}
+
+/// Safely opens an existing regular file without following symlinks and without blocking on FIFOs,
+/// reading at most `max_bytes`. Returns `Ok(None)` strictly on `ErrorKind::NotFound`.
+pub fn read_regular_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK on Darwin
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    opts.custom_flags(0x10000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK on Linux aarch64
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    opts.custom_flags(0x20000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK on Linux x86_64
+
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot open file safely: {e}")),
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect open file: {e}"))?;
+    if !meta.is_file() {
+        return Err(
+            "Refusing to read non-regular file (FIFO, socket, device, or directory).".to_string(),
+        );
+    }
+
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read file: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "File exceeds safe read limit ({} KB).",
+            max_bytes / 1024
+        ));
+    }
+    Ok(Some(buf))
 }
 
 /// Resolves `rel_path` strictly inside `canonical_workspace`, blocking traversal and ALL symlinks.
@@ -295,7 +367,7 @@ pub fn safe_join_canonical(canonical_root: &Path, rel_path: &str) -> Result<Path
         final_path.push(part);
     }
 
-    // Final check in case target exists as symlink or directory
+    // Final check in case target exists as symlink, directory, or special file (FIFO/socket/device)
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() {
             return Err("Target file is a symlink; refusing to read or write.".to_string());
@@ -303,31 +375,116 @@ pub fn safe_join_canonical(canonical_root: &Path, rel_path: &str) -> Result<Path
         if meta.is_dir() {
             return Err("Target path is a directory, not a file.".to_string());
         }
+        if !meta.is_file() {
+            return Err(
+                "Target path is not a regular file (FIFO, socket, or device blocked).".to_string(),
+            );
+        }
     }
 
     Ok(final_path)
 }
 
+/// Resolves an existing relative subdirectory strictly inside `canonical_root`, blocking
+/// traversal, `.git`, and all symlinks along every path component.
+pub fn safe_join_dir_canonical(canonical_root: &Path, rel_dir: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_dir.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Relative directory path cannot be empty.".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err("Directory path contains forbidden characters.".to_string());
+    }
+
+    let mut clean_components = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.eq_ignore_ascii_case(".git") {
+                    return Err("Accessing .git internals is not allowed.".to_string());
+                }
+                clean_components.push(part.to_os_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("Path traversal ('..') is not allowed.".to_string());
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("Absolute paths are not allowed; provide a relative path.".to_string());
+            }
+        }
+    }
+
+    if clean_components.is_empty() {
+        return Err("Directory path resolves to workspace root.".to_string());
+    }
+
+    let mut current = canonical_root.to_path_buf();
+    for part in &clean_components {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|e| format!("Directory component not accessible: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Symlink access is blocked for security: {}",
+                current.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Path component is not a directory: {}",
+                current.display()
+            ));
+        }
+        let canon_cur = fs::canonicalize(&current)
+            .map_err(|e| format!("Failed to resolve directory component: {e}"))?;
+        if !canon_cur.starts_with(canonical_root) {
+            return Err("Resolved directory escapes authorized workspace.".to_string());
+        }
+    }
+
+    Ok(current)
+}
+
 /// Atomically writes `bytes` to `target` using a same-directory temporary file,
 /// preserving existing file permissions and flushing with `sync_all()` before `rename()`.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_bytes_mode(target, bytes, None)
+}
+
+/// Atomically writes `bytes` to `target`, optionally enforcing an explicit Unix file mode
+/// (e.g. `Some(0o600)` for secret-bearing config files).
+pub fn atomic_write_bytes_mode(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| "Target file has no parent directory.".to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent directory: {e}"))?;
 
-    let existing_perms = fs::symlink_metadata(target)
-        .ok()
-        .filter(|m| !m.file_type().is_symlink() && m.is_file())
-        .map(|m| m.permissions());
+    let existing_perms = if unix_mode.is_none() {
+        fs::symlink_metadata(target)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .map(|m| m.permissions())
+    } else {
+        None
+    };
 
     let tmp_name = format!(".plm-tmp-{}", Uuid::new_v4());
     let tmp_path = parent.join(tmp_name);
 
     let write_result = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            opts.mode(mode);
+        }
+        let mut file = opts
             .open(&tmp_path)
             .map_err(|e| format!("Failed to create temp file: {e}"))?;
         file.write_all(bytes)
@@ -335,6 +492,14 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
         file.sync_all()
             .map_err(|e| format!("Failed to flush file to disk: {e}"))?;
         drop(file);
+
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("Failed to apply file permissions: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
 
         if let Some(perms) = existing_perms {
             fs::set_permissions(&tmp_path, perms)
@@ -358,19 +523,7 @@ pub fn list_workspace_files(
     max_files: usize,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
     let canonical_root = validate_workspace_root(root)?;
-    let mut out = Vec::new();
-    let mut files_found = 0usize;
-    let mut dirs_visited = 0usize;
-    walk_dir(
-        &canonical_root,
-        &canonical_root,
-        0,
-        6,
-        max_files,
-        &mut files_found,
-        &mut dirs_visited,
-        &mut out,
-    );
+    let mut out = walk_bfs(&canonical_root, &canonical_root, 6, max_files);
     out.sort_by(|a, b| {
         a.is_dir
             .cmp(&b.is_dir)
@@ -380,91 +533,107 @@ pub fn list_workspace_files(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_dir(
-    root: &Path,
-    current: &Path,
-    depth: usize,
+/// Walks a validated relative subfolder directly via BFS, returning `rel_path` entries relative
+/// to the workspace root so early alphabetical folders elsewhere in the repo never starve it.
+pub fn list_workspace_subdir_files(
+    root: &str,
+    rel_dir: &str,
+    max_files: usize,
+) -> Result<Vec<WorkspaceFileEntry>, String> {
+    let canonical_root = validate_workspace_root(root)?;
+    let sub_root = safe_join_dir_canonical(&canonical_root, rel_dir)?;
+    let mut out = walk_bfs(&canonical_root, &sub_root, 6, max_files);
+    out.sort_by(|a, b| {
+        a.is_dir
+            .cmp(&b.is_dir)
+            .reverse()
+            .then(a.rel_path.cmp(&b.rel_path))
+    });
+    Ok(out)
+}
+
+/// Breadth-first workspace walker with deterministic per-directory ordering so root manifests
+/// and top-level directories are always discovered before deep subtrees exhaust `max_files`.
+fn walk_bfs(
+    workspace_root: &Path,
+    start_dir: &Path,
     max_depth: usize,
     max_files: usize,
-    files_found: &mut usize,
-    dirs_visited: &mut usize,
-    out: &mut Vec<WorkspaceFileEntry>,
-) {
-    if depth > max_depth || *files_found >= max_files || *dirs_visited >= MAX_WALK_DIRS {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(current) else {
-        return;
-    };
+) -> Vec<WorkspaceFileEntry> {
+    let mut out = Vec::new();
+    let mut files_found = 0usize;
+    let mut dirs_visited = 0usize;
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((start_dir.to_path_buf(), 0));
 
-    let mut sorted: Vec<_> = entries.flatten().collect();
-    sorted.sort_by_key(|e| e.file_name());
-
-    for entry in sorted {
-        if *files_found >= max_files || *dirs_visited >= MAX_WALK_DIRS {
+    while let Some((current, depth)) = queue.pop_front() {
+        if depth > max_depth || files_found >= max_files || dirs_visited >= MAX_WALK_DIRS {
             break;
         }
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.') {
-            continue;
-        }
-        // Use symlink_metadata so symlinks are never traversed outside workspace or into cycles.
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .to_string();
 
-        let is_dir = meta.is_dir();
-        if is_dir {
-            *dirs_visited += 1;
-            out.push(WorkspaceFileEntry {
-                rel_path: rel,
-                is_dir: true,
-                size_bytes: 0,
-            });
-            walk_dir(
-                root,
-                &path,
-                depth + 1,
-                max_depth,
-                max_files,
-                files_found,
-                dirs_visited,
-                out,
-            );
-        } else {
-            *files_found += 1;
-            out.push(WorkspaceFileEntry {
-                rel_path: rel,
-                is_dir: false,
-                size_bytes: meta.len(),
-            });
+        let mut sorted: Vec<_> = entries.flatten().collect();
+        sorted.sort_by_key(|e| e.file_name());
+
+        let mut subdirs = Vec::new();
+        for entry in sorted {
+            if files_found >= max_files || dirs_visited >= MAX_WALK_DIRS {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.') {
+                continue;
+            }
+            // Use symlink_metadata so symlinks are never traversed outside workspace or into cycles.
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(workspace_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+
+            if meta.is_dir() {
+                dirs_visited += 1;
+                out.push(WorkspaceFileEntry {
+                    rel_path: rel,
+                    is_dir: true,
+                    size_bytes: 0,
+                });
+                if depth < max_depth {
+                    subdirs.push((path, depth + 1));
+                }
+            } else if meta.is_file() {
+                files_found += 1;
+                out.push(WorkspaceFileEntry {
+                    rel_path: rel,
+                    is_dir: false,
+                    size_bytes: meta.len(),
+                });
+            }
+        }
+
+        for sub in subdirs {
+            queue.push_back(sub);
         }
     }
+
+    out
 }
 
 pub fn read_workspace_file(workspace: &str, rel_path: &str) -> Result<String, String> {
     let full = safe_join(workspace, rel_path)?;
-    let meta = fs::symlink_metadata(&full).map_err(|e| format!("Could not stat file: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err("Refusing to read symlink.".to_string());
-    }
-    if meta.len() as usize > MAX_READ_BYTES {
-        return Err(format!(
-            "File exceeds safe preview limit ({} KB).",
-            MAX_READ_BYTES / 1024
-        ));
-    }
-    let content = fs::read_to_string(&full).map_err(|e| format!("Could not read file: {e}"))?;
+    let bytes = read_regular_nofollow_bounded(&full, MAX_READ_BYTES)?
+        .ok_or_else(|| format!("File does not exist: {rel_path}"))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "File is binary or non-UTF-8; cannot read as text.".to_string())?;
     Ok(content.chars().take(60_000).collect())
 }
 
@@ -483,6 +652,27 @@ pub fn list_checkpoints_in(data_dir: &Path) -> Vec<CheckpointRecord> {
         return vec![];
     };
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn list_checkpoints_for_workspace(workspace: &str) -> Result<Vec<CheckpointRecord>, String> {
+    let dir = app_data_dir()?;
+    list_checkpoints_for_workspace_in(&dir, workspace)
+}
+
+pub fn list_checkpoints_for_workspace_in(
+    data_dir: &Path,
+    workspace: &str,
+) -> Result<Vec<CheckpointRecord>, String> {
+    let canon_ws = validate_workspace_root(workspace)?;
+    let records = list_checkpoints_in(data_dir);
+    Ok(records
+        .into_iter()
+        .filter(|r| {
+            fs::canonicalize(&r.workspace_path)
+                .map(|c| c == canon_ws)
+                .unwrap_or(false)
+        })
+        .collect())
 }
 
 fn save_index_in(data_dir: &Path, records: &[CheckpointRecord]) -> Result<(), String> {
@@ -522,26 +712,20 @@ pub fn apply_file_with_checkpoint_in(
     let cp_dir = checkpoints_dir_in(data_dir)?;
     let id = format!("cp-{}", &Uuid::new_v4().to_string()[..8]);
 
-    let existed_before = match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err("Refusing to overwrite symlink.".to_string());
-            }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("Cannot inspect target path: {e}")),
-    };
-
     let backup_file = cp_dir.join(format!("{id}.bak"));
     let mut backup_sha256: Option<String> = None;
 
-    if existed_before {
-        let prev = fs::read(&target).map_err(|e| format!("Backup read failed: {e}"))?;
-        backup_sha256 = Some(sha256_hex(&prev));
-        atomic_write_bytes(&backup_file, &prev)
-            .map_err(|e| format!("Backup write failed (target untouched): {e}"))?;
-    }
+    let existed_before = match read_regular_nofollow_bounded(&target, MAX_WRITE_BYTES)
+        .map_err(|e| format!("Backup read failed: {e}"))?
+    {
+        Some(prev) => {
+            backup_sha256 = Some(sha256_hex(&prev));
+            atomic_write_bytes(&backup_file, &prev)
+                .map_err(|e| format!("Backup write failed (target untouched): {e}"))?;
+            true
+        }
+        None => false,
+    };
 
     // Re-validate immediately before atomic write to narrow TOCTOU window.
     let target_rechecked = safe_join_canonical(&canonical_root, rel_path)?;
@@ -588,6 +772,31 @@ pub fn undo_checkpoint(checkpoint_id: &str) -> Result<String, String> {
 }
 
 pub fn undo_checkpoint_in(data_dir: &Path, checkpoint_id: &str) -> Result<String, String> {
+    undo_checkpoint_impl(data_dir, None, checkpoint_id)
+}
+
+pub fn undo_checkpoint_for_workspace(
+    workspace: &str,
+    checkpoint_id: &str,
+) -> Result<String, String> {
+    let data_dir = app_data_dir()?;
+    undo_checkpoint_for_workspace_in(&data_dir, workspace, checkpoint_id)
+}
+
+pub fn undo_checkpoint_for_workspace_in(
+    data_dir: &Path,
+    workspace: &str,
+    checkpoint_id: &str,
+) -> Result<String, String> {
+    let canon_ws = validate_workspace_root(workspace)?;
+    undo_checkpoint_impl(data_dir, Some(&canon_ws), checkpoint_id)
+}
+
+fn undo_checkpoint_impl(
+    data_dir: &Path,
+    expected_workspace: Option<&Path>,
+    checkpoint_id: &str,
+) -> Result<String, String> {
     let _guard = lock_checkpoints();
     let cp_dir = checkpoints_dir_in(data_dir)?;
     let mut records = list_checkpoints_in(data_dir);
@@ -597,6 +806,15 @@ pub fn undo_checkpoint_in(data_dir: &Path, checkpoint_id: &str) -> Result<String
 
     let rec = records[pos].clone();
     let canonical_root = validate_workspace_root(&rec.workspace_path)?;
+    if let Some(expected) = expected_workspace {
+        if canonical_root != expected {
+            return Err(format!(
+                "Workspace mismatch: checkpoint '{checkpoint_id}' belongs to '{}', not the active authorized workspace '{}'.",
+                canonical_root.display(),
+                expected.display()
+            ));
+        }
+    }
     let target = safe_join_canonical(&canonical_root, &rec.file_path)?;
     let backup_file = cp_dir.join(format!("{}.bak", rec.id));
 
@@ -779,7 +997,35 @@ pub fn compute_unified_diff(
             ranges.push((start, end));
         }
         for (start, end) in ranges {
-            out.push_str(&format!("@@ -{} +{} @@\n", start + 1, start + 1));
+            let old_before = ops[..start]
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Context(_) | DiffOp::Remove(_)))
+                .count();
+            let new_before = ops[..start]
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Context(_) | DiffOp::Add(_)))
+                .count();
+            let old_count = ops[start..end]
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Context(_) | DiffOp::Remove(_)))
+                .count();
+            let new_count = ops[start..end]
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Context(_) | DiffOp::Add(_)))
+                .count();
+            let old_start = if old_count == 0 {
+                old_before
+            } else {
+                old_before + 1
+            };
+            let new_start = if new_count == 0 {
+                new_before
+            } else {
+                new_before + 1
+            };
+            out.push_str(&format!(
+                "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+            ));
             for op in &ops[start..end] {
                 match op {
                     DiffOp::Context(l) => {
@@ -832,40 +1078,14 @@ pub fn preview_workspace_diff(
     }
     let canonical_root = validate_workspace_root(workspace)?;
     let target = safe_join_canonical(&canonical_root, rel_path)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "macos")]
-    opts.custom_flags(0x0100); // O_NOFOLLOW on Darwin
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(0x20000); // O_NOFOLLOW on Linux
-
-    match opts.open(&target) {
-        Ok(file) => {
-            let meta = file
-                .metadata()
-                .map_err(|e| format!("Cannot inspect open file for diff: {e}"))?;
-            if !meta.is_file() {
-                return Err("Refusing to diff non-regular file.".to_string());
-            }
-            let mut buf = Vec::new();
-            file.take((MAX_READ_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read existing file for diff: {e}"))?;
-            if buf.len() > MAX_READ_BYTES {
-                return Err(format!(
-                    "Existing file exceeds safe diff preview limit ({} KB).",
-                    MAX_READ_BYTES / 1024
-                ));
-            }
+    match read_regular_nofollow_bounded(&target, MAX_READ_BYTES)? {
+        Some(buf) => {
             let prev = String::from_utf8(buf).map_err(|_| {
                 "Existing file is binary/non-UTF-8; cannot preview text diff.".to_string()
             })?;
             Ok(compute_unified_diff(&prev, new_content, rel_path, true))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(compute_unified_diff("", new_content, rel_path, false))
-        }
-        Err(e) => Err(format!("Cannot open target path for diff: {e}")),
+        None => Ok(compute_unified_diff("", new_content, rel_path, false)),
     }
 }
 
@@ -952,39 +1172,24 @@ pub fn apply_batch_with_checkpoints_in(
             }
         };
 
-        let existed_before = match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    rollback_in_flight(&applied);
-                    return Err(format!("Refusing to overwrite symlink: {}", item.rel_path));
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                rollback_in_flight(&applied);
-                return Err(format!("Cannot inspect target '{}': {e}", item.rel_path));
-            }
-        };
-
         let backup_file = cp_dir.join(format!("{id}.bak"));
         let mut backup_sha256: Option<String> = None;
 
-        if existed_before {
-            match fs::read(&target) {
-                Ok(prev) => {
-                    backup_sha256 = Some(sha256_hex(&prev));
-                    if let Err(e) = atomic_write_bytes(&backup_file, &prev) {
-                        rollback_in_flight(&applied);
-                        return Err(format!("Backup write failed for '{}': {e}", item.rel_path));
-                    }
-                }
-                Err(e) => {
+        let existed_before = match read_regular_nofollow_bounded(&target, MAX_WRITE_BYTES) {
+            Ok(Some(prev)) => {
+                backup_sha256 = Some(sha256_hex(&prev));
+                if let Err(e) = atomic_write_bytes(&backup_file, &prev) {
                     rollback_in_flight(&applied);
-                    return Err(format!("Backup read failed for '{}': {e}", item.rel_path));
+                    return Err(format!("Backup write failed for '{}': {e}", item.rel_path));
                 }
+                true
             }
-        }
+            Ok(None) => false,
+            Err(e) => {
+                rollback_in_flight(&applied);
+                return Err(format!("Backup read failed for '{}': {e}", item.rel_path));
+            }
+        };
 
         if let Err(e) = atomic_write_bytes(&target, item.content.as_bytes()) {
             if existed_before {
@@ -1073,6 +1278,31 @@ pub fn undo_batch_checkpoints(batch_id: &str) -> Result<Vec<String>, String> {
 /// Restores all checkpoints belonging to `batch_id` in reverse chronological order
 /// after pre-verifying every backup file's SHA-256 integrity.
 pub fn undo_batch_checkpoints_in(data_dir: &Path, batch_id: &str) -> Result<Vec<String>, String> {
+    undo_batch_checkpoints_impl(data_dir, None, batch_id)
+}
+
+pub fn undo_batch_checkpoints_for_workspace(
+    workspace: &str,
+    batch_id: &str,
+) -> Result<Vec<String>, String> {
+    let data_dir = app_data_dir()?;
+    undo_batch_checkpoints_for_workspace_in(&data_dir, workspace, batch_id)
+}
+
+pub fn undo_batch_checkpoints_for_workspace_in(
+    data_dir: &Path,
+    workspace: &str,
+    batch_id: &str,
+) -> Result<Vec<String>, String> {
+    let canon_ws = validate_workspace_root(workspace)?;
+    undo_batch_checkpoints_impl(data_dir, Some(&canon_ws), batch_id)
+}
+
+fn undo_batch_checkpoints_impl(
+    data_dir: &Path,
+    expected_workspace: Option<&Path>,
+    batch_id: &str,
+) -> Result<Vec<String>, String> {
     let _guard = lock_checkpoints();
     let cp_dir = checkpoints_dir_in(data_dir)?;
     let mut records = list_checkpoints_in(data_dir);
@@ -1087,12 +1317,22 @@ pub fn undo_batch_checkpoints_in(data_dir: &Path, batch_id: &str) -> Result<Vec<
         return Err(format!("No checkpoints found for batch '{batch_id}'."));
     }
 
-    // Phase 1: Pre-verify ALL targets and backup SHA-256 digests before touching disk.
+    // Phase 1: Pre-verify ALL targets (including active workspace authorization) and backup SHA-256 digests before touching disk.
     let mut verified_steps: Vec<(CheckpointRecord, PathBuf, Option<Vec<u8>>, PathBuf)> =
         Vec::with_capacity(batch_records.len());
 
     for rec in &batch_records {
         let canonical_root = validate_workspace_root(&rec.workspace_path)?;
+        if let Some(expected) = expected_workspace {
+            if canonical_root != expected {
+                return Err(format!(
+                    "Workspace mismatch: batch '{batch_id}' contains checkpoint '{}' belonging to '{}', not the active authorized workspace '{}'.",
+                    rec.id,
+                    canonical_root.display(),
+                    expected.display()
+                ));
+            }
+        }
         let target = safe_join_canonical(&canonical_root, &rec.file_path)?;
         let backup_file = cp_dir.join(format!("{}.bak", rec.id));
         let prev_bytes = if rec.existed_before {

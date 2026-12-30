@@ -1,16 +1,18 @@
-use crate::checkpoint::{safe_join_canonical, validate_workspace_root};
+use crate::checkpoint::{
+    read_regular_nofollow_bounded, safe_join_canonical, validate_workspace_root,
+};
 use crate::discovery::enriched_path;
 use crate::types::{GitStatusSummary, ProjectEnvironment};
 use std::env;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
-const MAX_GIT_OUTPUT_BYTES: u64 = 256 * 1024;
+const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_GIT_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const GIT_STATUS_TIMEOUT_SECS: u64 = 2;
 
 fn is_safe_unity_version(ver: &str) -> bool {
@@ -212,7 +214,7 @@ pub fn open_workspace_in_app(
     line: Option<u32>,
 ) -> Result<String, String> {
     let (bin, args) = validate_desktop_launch(workspace, app_id, rel_path, line)?;
-    Command::new(&bin)
+    let mut child = Command::new(&bin)
         .args(&args)
         .env("PATH", enriched_path())
         .stdin(Stdio::null())
@@ -220,6 +222,11 @@ pub fn open_workspace_in_app(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to open '{app_id}' via '{bin}': {e}"))?;
+
+    // Reap the launcher child asynchronously so repeated launches never accumulate zombie processes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 
     Ok(format!("Opened {app_id}"))
 }
@@ -237,13 +244,10 @@ pub fn desktop_dir() -> Option<String> {
 
 fn read_git_head_branch(gitdir: &Path) -> (Option<String>, bool) {
     let head_path = gitdir.join("HEAD");
-    let Ok(meta) = fs::symlink_metadata(&head_path) else {
+    let Ok(Some(bytes)) = read_regular_nofollow_bounded(&head_path, 4096) else {
         return (None, false);
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
-        return (None, false);
-    }
-    let Ok(raw) = fs::read_to_string(&head_path) else {
+    let Ok(raw) = String::from_utf8(bytes) else {
         return (None, false);
     };
     let trimmed = raw.trim();
@@ -259,57 +263,226 @@ fn read_git_head_branch(gitdir: &Path) -> (Option<String>, bool) {
     (None, false)
 }
 
-fn git_config_is_safe(gitdir: &Path) -> bool {
-    let cfg_path = gitdir.join("config");
-    let Ok(meta) = fs::symlink_metadata(&cfg_path) else {
-        return true;
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() as usize > MAX_GIT_CONFIG_BYTES
+/// Parses a `[section]` or `[section "subsection"]` header line strictly.
+/// Rejects any non-comment trailing token after `]` (blocking inline `[filter "x"] clean = ...`
+/// and chained `[a][include]` syntax) and returns the lowercased section name.
+fn parse_strict_git_section_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ']' => {
+                close_idx = Some(idx);
+                break;
+            }
+            '[' => return None,
+            _ => {}
+        }
+    }
+    let close = close_idx?;
+    let trailing = rest[close + 1..].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') && !trailing.starts_with(';') {
+        // Disallow any inline key-value or chained `[section]` on the same line.
+        return None;
+    }
+
+    let inner = rest[..close].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let sec_name = inner
+        .split(|c: char| c.is_ascii_whitespace() || c == '"')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if sec_name.is_empty()
+        || !sec_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(sec_name)
+}
+
+fn is_allowed_git_section(section: &str) -> bool {
+    if section.starts_with("include")
+        || section.starts_with("filter")
+        || section.starts_with("diff")
+        || section.starts_with("extensions")
+        || section.starts_with("credential")
+        || section.starts_with("alias")
     {
         return false;
     }
-    let Ok(file) = File::open(&cfg_path) else {
-        return false;
-    };
-    let mut buf = String::new();
-    if file
-        .take((MAX_GIT_CONFIG_BYTES + 1) as u64)
-        .read_to_string(&mut buf)
-        .is_err()
-        || buf.len() > MAX_GIT_CONFIG_BYTES
-    {
+    matches!(
+        section,
+        "core"
+            | "branch"
+            | "remote"
+            | "user"
+            | "init"
+            | "pull"
+            | "push"
+            | "fetch"
+            | "status"
+            | "color"
+            | "advice"
+            | "tag"
+            | "log"
+            | "pack"
+            | "gc"
+            | "checkout"
+            | "rebase"
+            | "commit"
+    )
+}
+
+fn is_forbidden_git_key(key: &str) -> bool {
+    matches!(
+        key,
+        "fsmonitor"
+            | "clean"
+            | "smudge"
+            | "process"
+            | "textconv"
+            | "external"
+            | "sshcommand"
+            | "hookspath"
+            | "editor"
+            | "pager"
+            | "askpass"
+            | "helper"
+            | "worktreeconfig"
+            | "attributesfile"
+            | "gitproxy"
+            | "command"
+            | "program"
+            | "exec"
+            | "driver"
+            | "worktree"
+    )
+}
+
+fn is_allowed_core_git_key(key: &str) -> bool {
+    matches!(
+        key,
+        "repositoryformatversion"
+            | "filemode"
+            | "bare"
+            | "logallrefupdates"
+            | "ignorecase"
+            | "precomposeunicode"
+            | "autocrlf"
+            | "eol"
+            | "safecrlf"
+            | "symlinks"
+            | "quotepath"
+            | "longpaths"
+            | "protecthfs"
+            | "protectntfs"
+            | "trustctime"
+            | "checkstat"
+            | "fscache"
+            | "preloadindex"
+            | "untrackedcache"
+            | "splitindex"
+            | "compression"
+            | "loosecompression"
+            | "bigfilethreshold"
+            | "excludesfile"
+            | "commentchar"
+            | "whitespace"
+            | "abbrev"
+            | "notesref"
+            | "hidedotfiles"
+    )
+}
+
+fn git_config_is_safe(gitdir: &Path) -> bool {
+    // Reject repos carrying per-worktree config overrides which Git reads outside `.git/config`.
+    if fs::symlink_metadata(gitdir.join("config.worktree")).is_ok() {
         return false;
     }
 
-    for line in buf.lines() {
-        let trimmed = line.trim();
+    let cfg_path = gitdir.join("config");
+    let buf = match read_regular_nofollow_bounded(&cfg_path, MAX_GIT_CONFIG_BYTES) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+
+    let mut current_section: Option<String> = None;
+
+    for raw_line in buf.lines() {
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("[include") {
+        // Fail closed on backslash line continuations so multi-line constructs cannot smuggle keys.
+        if trimmed.ends_with('\\') {
             return false;
         }
-        if let Some((key_raw, _)) = lower.split_once('=') {
-            let key = key_raw.trim();
-            if matches!(
-                key,
-                "fsmonitor"
-                    | "clean"
-                    | "smudge"
-                    | "process"
-                    | "textconv"
-                    | "external"
-                    | "sshcommand"
-                    | "hookspath"
-                    | "editor"
-                    | "pager"
-                    | "askpass"
-                    | "helper"
-            ) {
+        if trimmed.starts_with('[') {
+            let Some(sec) = parse_strict_git_section_header(trimmed) else {
                 return false;
+            };
+            if !is_allowed_git_section(&sec) {
+                return false;
+            }
+            current_section = Some(sec);
+            continue;
+        }
+
+        let Some(section) = current_section.as_deref() else {
+            // Key outside any valid section header.
+            return false;
+        };
+
+        let (key_part, val_part) = match trimmed.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (trimmed.split(['#', ';']).next().unwrap_or("").trim(), None),
+        };
+        let key = key_part.to_ascii_lowercase();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+        if is_forbidden_git_key(&key) {
+            return false;
+        }
+        if section == "core" {
+            if !is_allowed_core_git_key(&key) {
+                return false;
+            }
+            // Format version != 0 enables repository extensions (e.g. worktreeConfig).
+            if key == "repositoryformatversion" {
+                let ver = val_part
+                    .unwrap_or("")
+                    .split(['#', ';'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if ver != "0" {
+                    return false;
+                }
             }
         }
     }
@@ -317,8 +490,8 @@ fn git_config_is_safe(gitdir: &Path) -> bool {
 }
 
 /// Runs a hardened, non-blocking, read-only `git status --porcelain=v1 --branch` inside the
-/// authorized workspace (2s timeout, bounded stdout, no upward repo discovery, and refuses to
-/// invoke `git` if `.git/config` contains executable keys such as `core.fsmonitor` or filters).
+/// authorized workspace (2s timeout, bounded memory + deadlock-free stdout draining, no upward
+/// repo discovery, and refuses to invoke `git` unless `.git/config` passes a strict allowlist).
 pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, String> {
     let root = validate_workspace_root(workspace)?;
     let dot_git = root.join(".git");
@@ -373,6 +546,8 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
         "status",
         "--porcelain=v1",
         "--branch",
+        "--ignore-submodules=all",
+        "--no-renames",
     ])
     .current_dir(&root)
     .env("PATH", enriched_path())
@@ -381,35 +556,71 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_ASKPASS", "")
     .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
     .env("GIT_ATTR_NOSYSTEM", "1")
+    .env("LC_ALL", "C")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let Ok(mut child) = cmd.spawn() else {
         return Ok(head_fallback());
     };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_git_child_group(&mut child).await;
         return Ok(head_fallback());
     };
 
     let read_fut = async {
-        let mut limited = stdout.take(MAX_GIT_OUTPUT_BYTES);
         let mut bytes = Vec::new();
-        let _ = limited.read_to_end(&mut bytes).await;
+        let mut overflowed = false;
+        let mut total_drained = 0usize;
+        let mut total_newlines = 0usize;
+        let mut last_byte_was_nl = true;
+        let mut chunk = [0u8; 8192];
+
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let slice = &chunk[..n];
+                    total_drained = total_drained.saturating_add(n);
+                    total_newlines = total_newlines
+                        .saturating_add(slice.iter().filter(|&&b| b == b'\n').count());
+                    last_byte_was_nl = slice[n - 1] == b'\n';
+
+                    if bytes.len() < MAX_GIT_OUTPUT_BYTES {
+                        let avail = MAX_GIT_OUTPUT_BYTES - bytes.len();
+                        let take = n.min(avail);
+                        bytes.extend_from_slice(&slice[..take]);
+                        if take < n {
+                            overflowed = true;
+                        }
+                    } else {
+                        overflowed = true;
+                    }
+
+                    if total_drained >= MAX_GIT_DRAIN_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // Explicitly drop stdout BEFORE awaiting child exit so git never blocks on a full pipe.
+        drop(stdout);
         let status = child.wait().await;
-        (status, bytes)
+        (status, bytes, overflowed, total_newlines, last_byte_was_nl)
     };
 
-    let (status, bytes) =
+    let (status, bytes, overflowed, total_newlines, last_byte_was_nl) =
         match tokio::time::timeout(Duration::from_secs(GIT_STATUS_TIMEOUT_SECS), read_fut).await {
             Ok(res) => res,
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_git_child_group(&mut child).await;
                 return Ok(head_fallback());
             }
         };
@@ -449,7 +660,13 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
         }
     }
 
-    let dirty_count = lines.filter(|l| !l.trim().is_empty()).count();
+    let dirty_count = if overflowed {
+        total_newlines
+            .saturating_sub(1)
+            .saturating_add(usize::from(!last_byte_was_nl))
+    } else {
+        lines.filter(|l| !l.trim().is_empty()).count()
+    };
     let (fallback_branch, fallback_detached) = read_git_head_branch(&dot_git);
     Ok(GitStatusSummary {
         is_repo: true,
@@ -457,4 +674,18 @@ pub async fn detect_git_status(workspace: &str) -> Result<GitStatusSummary, Stri
         detached: detached || fallback_detached,
         dirty_count,
     })
+}
+
+async fn kill_git_child_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
