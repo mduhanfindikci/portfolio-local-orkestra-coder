@@ -2,7 +2,7 @@
 
 **Native macOS Desktop Orchestrator (Rust `crates/plm-core` + Tauri v2 + React/Vite) built around five core engineering primitives:**
 1. **Workspace-First Hub (`⌘O`), Desktop-Default Finder Picker & Hardened Git Status** with strict **Workspace Trust** (zero silent folder auto-authorization on startup), 1-click recent workspaces, auto-loaded project rules (`.orkestra/rules.md` / `CLAUDE.md`), and deep searchable **`@workspace` (whole folder) / `@folder/` / `@file`** context (depth 6, up to 500 files, skipping Unity `Library/` and build caches).
-2. **In-Chat Model, Context (`num_ctx`) & Per-Stage Routing (`Planner → Critic → Builder → Format Check`)** for local Ollama models (`8K / 16K / 32K` context + real measured `tok/s` from Ollama `eval_count`/`eval_duration`) and whitelisted CLI tools, with bounded Critic↔Builder refinement and `< 24 GB` unified-memory swap guards.
+2. **In-Chat Model, Context (`num_ctx`) & Per-Stage Routing (`Planner → Critic → Builder → Format Check`)** for local Ollama models (`8K / 16K / 32K` context + real measured `tok/s` from Ollama `eval_count`/`eval_duration`) and whitelisted CLI tools, with bounded Critic↔Builder refinement, optional opt-in **Workspace Auto** (`workspace_autonomous`) mode, and `< 24 GB` unified-memory swap guards.
 3. **Zed-Style Editable Diff Review & Atomic Batch SHA-256 Rollback** with live debounced Rust Unified Diff, symlink/traversal defense, Unix permission preservation, and multi-turn `batch_id` undo.
 4. **Universal Pure-Rust Stdio MCP Client (`mcp_client.rs`)** connecting to Unity MCP, Blender MCP, or custom local MCP servers with mid-run pause/resume approval gates (never auto-trusting `readOnlyHint`).
 5. **Universal Command Palette (`⌘K`) & Allowlisted macOS Desktop App Bridges (`desktop_bridge.rs`)** opening authorized workspaces/files in **VS Code, Cursor, Unity, and Finder** (plus macOS Dock reopen) with zero shell interpolation.
@@ -18,28 +18,24 @@
 - **Apple Silicon Memory-Aware Routing:** On Macs with `< 24 GB` unified memory, all stages stay pinned to one loaded Ollama model to prevent mid-run model eviction/thrashing. On `>= 24 GB` Macs with 2+ models installed, the Critic stage can use a second model.
 - **Process & Stream Safety:** Concurrent bounded `stdout`/`stderr` draining (prevents pipe-buffer deadlocks), non-zero exit-code reporting, instant `tokio::select!` cancellation, timeouts, `kill_on_drop`, and byte-safe UTF-8 line decoding for multi-byte languages (including Turkish).
 
-### 2. Atomic File Apply & SHA-256 Checkpoint Rollback
-- **Backend Workspace Authorization:** Every read, write, list, rollback, and verification IPC call must match the canonical workspace explicitly authorized via `set_workspace`.
-- **Symlink & Traversal Defense:** Rejects `..`, null bytes, `.git` paths, symlink escapes (verified component-by-component via `symlink_metadata` + `canonicalize`), and sensitive directories (`/`, `/System`, `/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `Library/Keychains`).
-- **Crash-Safe Writes & Verified Undo:** Writes go through a same-directory temp file + Unix permission preservation + `sync_all()` + atomic `rename()`. Prior contents are archived with a pure-Rust FIPS 180-4 **SHA-256** digest under `~/Library/Application Support/PortfolioLocalOrkestraCoder/checkpoints/`, and rollback aborts if a backup file is tampered with or corrupted.
+### 2. Atomic File Apply, Opt-In Workspace Auto & SHA-256 Checkpoint Rollback
+- **Backend Workspace Authorization:** Every read, write, list, diff, Git status, project rules, checkpoint list/rollback (`cmd_list_checkpoints`, `cmd_undo_checkpoint`, `cmd_undo_batch`), desktop-bridge, and verification IPC call is strictly bound to the canonical workspace explicitly authorized via `cmd_set_workspace`.
+- **Symlink, FIFO & Traversal Defense:** Rejects `..`, null bytes, `.git` paths, symlinks and non-regular files (FIFOs/sockets/devices) via component-by-component `symlink_metadata` + `canonicalize` + `O_NOFOLLOW | O_NONBLOCK` bounded reads, and blocks OS system subtrees (`/System`, `/etc`, `/private/etc`, `/usr`, `/bin`, `/sbin`, `/Library`), exact roots (`/`, `/private`, `/var`, `/private/var`), `$HOME`, the app's own data directory, and credential subtrees (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/Library/Keychains`).
+- **Crash-Safe Writes, Opt-In Autonomous Mode & Verified Undo:** Writes go through a same-directory temp file + Unix permission preservation + `sync_all()` + atomic `rename()`. Default mode is **Approved** (review editable Unified Diff before applying); an explicit opt-in **Workspace Auto** (`workspace_autonomous`) mode can auto-write artifacts atomically under a single run-level `batch_id` across up to 3 refinement turns (resetting to **Approved** on workspace switch). Prior contents are archived with a pure-Rust FIPS 180-4 **SHA-256** digest under `~/Library/Application Support/PortfolioLocalOrkestraCoder/checkpoints/`, and rollback aborts if a backup file is tampered with or corrupted.
 
 ### 3. Sandboxed Live Preview & Confirmed Build Check
-- **Isolated Preview:** Generated HTML/CSS/JS runs inside `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer">` with an injected `default-src 'none'` meta CSP (blocks network calls and parent DOM access).
+- **Isolated Preview:** Generated HTML/CSS/JS runs inside `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer">` with an inert-`DOMParser`-injected `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none';` meta CSP inside `<head>` (blocking network calls, form submissions, and parent DOM access).
 - **Honest Verification Separation:**
   - **`Format Check`** runs automatically and explicitly states it only validates non-empty output and balanced markdown code fences (` ``` `).
-  - **`Build Check`** runs actual `cargo check --workspace`, `npm run build`, or `dotnet build --nologo` inside the authorized workspace **only after an explicit code-execution confirmation dialog** (and backend `confirmed: true` IPC guard), because build tools execute local scripts (`build.rs`, proc-macros, `package.json` scripts, MSBuild targets) including AI-generated edits.
+  - **`Build Check`** runs actual `cargo check --workspace`, `npm run build`, or `dotnet build --nologo` inside the authorized workspace **only after an explicit code-execution confirmation dialog (`alertdialog`)**, either manually via `cmd_verify_workspace(..., confirmed: true)` or optionally inside the **Workspace Auto** refinement loop via `cmd_start_run` with `auto_build_check_confirmed: true` (reset on workspace switch), because build tools execute local scripts (`build.rs`, proc-macros, `package.json` scripts, MSBuild targets) including AI-generated edits.
 
 *(Secondary utilities: bilingual `EN / TR` UI, optional macOS `say --` voice summary, and optional system-prompt Role Presets accessible via `G`.)*
 
 ---
 
-## Screenshots & Demo
+## Interface Preview
 
-> *Visual placeholders — place Apple Silicon macOS captures under `docs/screenshots/`.*
-
-- **Sequential Pipeline & Inspect Drawer (`⌘E`):** `<!-- TODO: add docs/screenshots/pipeline-drawer.png -->`
-- **Sandboxed Live Preview & SHA-256 Rollback:** `<!-- TODO: add docs/screenshots/vibecoder-rollback.png -->`
-- **End-to-End Walkthrough GIF:** `<!-- TODO: add docs/screenshots/demo.gif -->`
+Native Apple Silicon macOS screenshots (Sequential Pipeline & Inspect Drawer `⌘E`, Editable Unified Diff & Sandboxed Preview, and SHA-256 Batch Rollback) are published on the [GitHub Releases](https://github.com/mduhanfindikci/portfolio-local-orkestra-coder/releases/latest) page. You can also launch the interactive UI preview locally without building the Rust shell via `npm run ui:dev`.
 
 ---
 
@@ -83,7 +79,7 @@ npm run tauri:dmg
 | :--- | :--- | :--- |
 | **`[LOCAL]` / `[YEREL]`** (Ollama) | HTTP streaming to `http://127.0.0.1:11434` | Prompts stay on your Mac. Zero external CDNs or telemetry (native Apple system fonts only). |
 | **`[EXTERNAL CLI]` / `[HARİCİ/CLI]`** (`opencode`, `claude`, `gemini`, `codex`) | Spawns locally installed CLI binary in the authorized workspace | **May send prompts and workspace files to third-party cloud APIs** via that CLI's own configuration and credentials. Runs with your OS user privileges. |
-| **Local Storage** | `~/Library/Application Support/PortfolioLocalOrkestraCoder/` | Atomic `sessions.json` (8 MB cap; corrupt files backed up as `sessions.corrupt.<ts>.bak`) and up to 30 SHA-256 checkpoints. |
+| **Local Storage** | `~/Library/Application Support/PortfolioLocalOrkestraCoder/` | Atomic `sessions.json` (8 MB cap; corrupt files backed up as `sessions.corrupt.<ts>.bak`), up to 30 SHA-256 checkpoints under `checkpoints/`, `recent_workspaces.json` (64 KB read cap), and `mcp_servers.json` (`0600` Unix permissions on disk; env values masked as `***` over IPC). |
 
 See [SECURITY.md](SECURITY.md) for the full threat model and residual risks.
 

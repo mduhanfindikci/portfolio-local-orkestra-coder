@@ -5,6 +5,13 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-check:
     name: Rust Format, Clippy & Tests (macOS Apple Silicon)
@@ -34,6 +41,9 @@ jobs:
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
+
+      - name: Validate macOS DMG build script syntax
+        run: bash -n scripts/build-dmg.sh
 
       - name: Run Clippy with warnings as errors
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
