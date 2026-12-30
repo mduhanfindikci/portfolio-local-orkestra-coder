@@ -1,5 +1,6 @@
 use crate::checkpoint::{
-    apply_batch_with_checkpoints, read_workspace_file, validate_workspace_root,
+    apply_batch_with_checkpoints, list_workspace_files, read_workspace_file,
+    validate_workspace_root,
 };
 use crate::cli_runner::{run_command_streaming, run_local_cli, CancelSignal};
 use crate::desktop_bridge::detect_project_environment;
@@ -272,32 +273,248 @@ fn format_recent_context(history: &[ChatHistoryItem]) -> String {
     format!("\n\nRECENT CONVERSATION CONTEXT:\n{}\n", recent.join("\n"))
 }
 
-/// Reads up to `MAX_ATTACHED_FILES` authorized workspace files safely for prompt context.
+const MAX_COMPACT_MAP_BYTES: usize = 2_500;
+const MAX_OVERVIEW_TREE_BYTES: usize = 6_144;
+const MAX_OVERVIEW_KEY_FILE_BYTES: usize = 12 * 1024;
+const MAX_OVERVIEW_KEY_FILES: usize = 6;
+
+const KEY_PROJECT_FILES: &[&str] = &[
+    "README.md",
+    "readme.md",
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "ProjectSettings/ProjectVersion.txt",
+    "src/main.rs",
+    "src/lib.rs",
+    "src/App.tsx",
+    "index.html",
+];
+
+fn append_clipped_section(
+    out: &mut String,
+    total_bytes: &mut usize,
+    header: &str,
+    body: &str,
+    max_chunk_bytes: usize,
+) {
+    if *total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
+        return;
+    }
+    let mut clipped = String::new();
+    for ch in body.chars() {
+        let next_len = clipped.len() + ch.len_utf8();
+        if next_len > max_chunk_bytes || *total_bytes + next_len > MAX_ATTACHED_TOTAL_BYTES {
+            break;
+        }
+        clipped.push(ch);
+    }
+    if clipped.is_empty() {
+        return;
+    }
+    *total_bytes += clipped.len();
+    out.push_str(header);
+    out.push_str(&clipped);
+    out.push('\n');
+}
+
+fn is_safe_subfolder_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    let no_slash = trimmed.trim_end_matches('/');
+    if no_slash.is_empty()
+        || no_slash.contains('\0')
+        || no_slash.contains('\\')
+        || no_slash.starts_with('/')
+    {
+        return None;
+    }
+    for seg in no_slash.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
+            return None;
+        }
+    }
+    Some(format!("{no_slash}/"))
+}
+
+/// Builds a lightweight bounded file map (max ~2.5 KB, 40 entries) automatically included
+/// whenever a workspace is authorized so models immediately see the folder layout.
+pub fn build_compact_workspace_map(workspace: &str) -> String {
+    let Ok(entries) = list_workspace_files(workspace, 120) else {
+        return String::new();
+    };
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    for entry in entries.iter().take(40) {
+        let line = if entry.is_dir {
+            format!("  {}/", entry.rel_path)
+        } else {
+            format!("  {}", entry.rel_path)
+        };
+        if bytes + line.len() + 1 > MAX_COMPACT_MAP_BYTES {
+            break;
+        }
+        bytes += line.len() + 1;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let extra = if entries.len() > lines.len() {
+        format!("\n  ... ({} total entries discovered)", entries.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "\nWORKSPACE FILE MAP (authorized folder):\n{}{}\n",
+        lines.join("\n"),
+        extra
+    )
+}
+
+/// Reads up to `MAX_ATTACHED_FILES` authorized workspace targets safely for prompt context:
+/// - `"@workspace"` attaches the full project directory tree (up to 160 paths) + up to 6 key files
+/// - `"subfolder/"` attaches the directory listing + up to 6 readable files inside that subfolder
+/// - `"path/to/file"` attaches that individual file
 pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
     if workspace.trim().is_empty() || rel_paths.is_empty() {
+        return String::new();
+    }
+    if validate_workspace_root(workspace).is_err() {
         return String::new();
     }
     let mut out = String::new();
     let mut total_bytes = 0usize;
 
     for rel in rel_paths.iter().take(MAX_ATTACHED_FILES) {
-        let Ok(content) = read_workspace_file(workspace, rel) else {
+        let trimmed = rel.trim();
+        if trimmed == "@workspace" {
+            let Ok(entries) = list_workspace_files(workspace, 250) else {
+                continue;
+            };
+            let mut tree_lines = Vec::new();
+            let mut tree_bytes = 0usize;
+            for entry in entries.iter().take(160) {
+                let line = if entry.is_dir {
+                    format!("{}/", entry.rel_path)
+                } else {
+                    entry.rel_path.clone()
+                };
+                if tree_bytes + line.len() + 1 > MAX_OVERVIEW_TREE_BYTES {
+                    break;
+                }
+                tree_bytes += line.len() + 1;
+                tree_lines.push(line);
+            }
+            if !tree_lines.is_empty() {
+                append_clipped_section(
+                    &mut out,
+                    &mut total_bytes,
+                    "\n--- WORKSPACE TREE (@workspace) ---\n",
+                    &tree_lines.join("\n"),
+                    MAX_OVERVIEW_TREE_BYTES,
+                );
+            }
+
+            // Pick up to 6 key manifest/entry files first, then fallback to first readable text files.
+            let mut key_candidates: Vec<String> = Vec::new();
+            for &preferred in KEY_PROJECT_FILES {
+                if entries.iter().any(|e| !e.is_dir && e.rel_path == preferred) {
+                    key_candidates.push(preferred.to_string());
+                }
+            }
+            if key_candidates.len() < MAX_OVERVIEW_KEY_FILES {
+                for entry in entries.iter().filter(|e| !e.is_dir) {
+                    if key_candidates.len() >= MAX_OVERVIEW_KEY_FILES {
+                        break;
+                    }
+                    if !key_candidates.contains(&entry.rel_path) {
+                        key_candidates.push(entry.rel_path.clone());
+                    }
+                }
+            }
+            for key_rel in key_candidates.into_iter().take(MAX_OVERVIEW_KEY_FILES) {
+                if let Ok(content) = read_workspace_file(workspace, &key_rel) {
+                    append_clipped_section(
+                        &mut out,
+                        &mut total_bytes,
+                        &format!("\n--- WORKSPACE KEY FILE: {key_rel} ---\n"),
+                        &content,
+                        MAX_OVERVIEW_KEY_FILE_BYTES,
+                    );
+                }
+                if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if trimmed.ends_with('/') {
+            let Some(prefix) = is_safe_subfolder_prefix(trimmed) else {
+                continue;
+            };
+            let Ok(entries) = list_workspace_files(workspace, 500) else {
+                continue;
+            };
+            let matched: Vec<_> = entries
+                .iter()
+                .filter(|e| e.rel_path.starts_with(&prefix))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            let listing: Vec<String> = matched
+                .iter()
+                .take(80)
+                .map(|e| {
+                    if e.is_dir {
+                        format!("{}/", e.rel_path)
+                    } else {
+                        e.rel_path.clone()
+                    }
+                })
+                .collect();
+            append_clipped_section(
+                &mut out,
+                &mut total_bytes,
+                &format!("\n--- ATTACHED FOLDER: {prefix} ---\n"),
+                &listing.join("\n"),
+                MAX_OVERVIEW_TREE_BYTES,
+            );
+            for file_entry in matched
+                .into_iter()
+                .filter(|e| !e.is_dir)
+                .take(MAX_OVERVIEW_KEY_FILES)
+            {
+                if let Ok(content) = read_workspace_file(workspace, &file_entry.rel_path) {
+                    append_clipped_section(
+                        &mut out,
+                        &mut total_bytes,
+                        &format!("\n--- FOLDER FILE: {} ---\n", file_entry.rel_path),
+                        &content,
+                        MAX_OVERVIEW_KEY_FILE_BYTES,
+                    );
+                }
+                if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let Ok(content) = read_workspace_file(workspace, trimmed) else {
             continue;
         };
-        let mut clipped = String::new();
-        for ch in content.chars() {
-            if clipped.len() + ch.len_utf8() > MAX_ATTACHED_FILE_BYTES
-                || total_bytes + clipped.len() + ch.len_utf8() > MAX_ATTACHED_TOTAL_BYTES
-            {
-                break;
-            }
-            clipped.push(ch);
-        }
-        if clipped.is_empty() {
-            continue;
-        }
-        total_bytes += clipped.len();
-        out.push_str(&format!("\n--- ATTACHED FILE: {rel} ---\n{clipped}\n"));
+        append_clipped_section(
+            &mut out,
+            &mut total_bytes,
+            &format!("\n--- ATTACHED FILE: {trimmed} ---\n"),
+            &content,
+            MAX_ATTACHED_FILE_BYTES,
+        );
         if total_bytes >= MAX_ATTACHED_TOTAL_BYTES {
             break;
         }
@@ -306,7 +523,7 @@ pub fn load_attached_context(workspace: &str, rel_paths: &[String]) -> String {
     if out.is_empty() {
         String::new()
     } else {
-        format!("\n\nWORKSPACE ATTACHED FILES:{out}\n")
+        format!("\n\nWORKSPACE ATTACHED CONTEXT:{out}\n")
     }
 }
 
@@ -730,6 +947,17 @@ where
         }
         _ => String::new(),
     };
+
+    let has_whole_workspace_attached = req.attached_files.iter().any(|f| f.trim() == "@workspace");
+    let compact_map = if !has_whole_workspace_attached {
+        req.workspace_path
+            .as_deref()
+            .map(build_compact_workspace_map)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let project_banner = format!("{project_banner}{compact_map}");
 
     let loaded_rules = req.workspace_path.as_deref().and_then(load_project_rules);
     let system_rules = format_project_rules_for_system(

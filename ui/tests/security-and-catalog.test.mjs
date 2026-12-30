@@ -331,3 +331,10 @@ test("Deferred minors polish: IME composition guards, modal non-stacking, ARIA l
   assert.match(appSrc, /!sidebarOpen/);
   assert.match(appSrc, /msg\.evalTokens\s*\|\|/);
 });
+
+test("Composer supports attaching whole @workspace folder, subfolders, and one-click folder inspection", () => {
+  const appSrc = readFileSync(path.join(uiRoot, "src", "App.tsx"), "utf8");
+  assert.match(appSrc, /"@workspace"/);
+  assert.match(appSrc, /attachKind/);
+  assert.match(appSrc, /handleInspectWorkspace/);
+});

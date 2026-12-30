@@ -121,6 +121,9 @@ export function App() {
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const [attachPickerOpen, setAttachPickerOpen] = useState<boolean>(false);
   const [attachSearch, setAttachSearch] = useState<string>("");
+  const [attachKind, setAttachKind] = useState<"all" | "folders" | "files">(
+    "all"
+  );
   const [contextWindow, setContextWindow] = useState<number | null>(null);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -507,12 +510,14 @@ export function App() {
     async (
       customPrompt?: string,
       overrideStrategy?: RunStrategy,
-      overrideProfessionId?: string
+      overrideProfessionId?: string,
+      overrideAttachedFiles?: string[]
     ) => {
       const text = (customPrompt ?? input).trim();
       if (!text || activeRunId) return;
 
       const useStrategy = overrideStrategy ?? strategy;
+      const useAttached = overrideAttachedFiles ?? attachedFiles;
       const prof = overrideProfessionId
         ? getProfessionById(overrideProfessionId)
         : activeProfession;
@@ -582,7 +587,7 @@ export function App() {
           history: historyPayload,
           stageModels,
           executionMode,
-          attachedFiles,
+          attachedFiles: useAttached,
           maxTurns,
           autoBuildCheckConfirmed,
           enabledMcpServers,
@@ -666,6 +671,23 @@ export function App() {
       await refreshSystem(picked);
     }
   }, [refreshSystem]);
+
+  const handleInspectWorkspace = useCallback(() => {
+    if (!workspacePath) {
+      void handlePickFolder();
+      return;
+    }
+    const nextAttached = attachedFiles.includes("@workspace")
+      ? attachedFiles
+      : ["@workspace", ...attachedFiles].slice(0, 6);
+    setAttachedFiles(nextAttached);
+    setAttachPickerOpen(false);
+    const prompt =
+      lang === "tr"
+        ? `Seçili "${workspaceBasename(workspacePath)}" klasörünü genel olarak incele: klasör mimarisi, ana dosyalar/modüller, olası risk veya eksikler ve en mantıklı sonraki adımları net şekilde özetle.`
+        : `Inspect the selected "${workspaceBasename(workspacePath)}" workspace: summarize the folder architecture, key modules/files, potential risks or gaps, and recommended next steps.`;
+    void handleSend(prompt, "deep_swarm", undefined, nextAttached);
+  }, [attachedFiles, handlePickFolder, handleSend, lang, workspacePath]);
 
   const handleApplyBatch = async (items: BatchApplyItem[], label: string) => {
     if (!workspacePath) {
@@ -866,14 +888,28 @@ export function App() {
     [checkpoints, workspacePath]
   );
 
-  const filteredAttachableFiles = useMemo(() => {
+  const folderEntriesCount = useMemo(
+    () => workspaceFiles.filter((f) => f.isDir).length,
+    [workspaceFiles]
+  );
+  const fileEntriesCount = useMemo(
+    () => workspaceFiles.filter((f) => !f.isDir).length,
+    [workspaceFiles]
+  );
+
+  const filteredAttachableItems = useMemo(() => {
     const q = attachSearch.trim().toLowerCase();
-    const filesOnly = workspaceFiles.filter((f) => !f.isDir);
-    if (!q) return filesOnly.slice(0, 60);
-    return filesOnly
+    const scoped =
+      attachKind === "folders"
+        ? workspaceFiles.filter((f) => f.isDir)
+        : attachKind === "files"
+          ? workspaceFiles.filter((f) => !f.isDir)
+          : workspaceFiles;
+    if (!q) return scoped.slice(0, 60);
+    return scoped
       .filter((f) => f.relPath.toLowerCase().includes(q))
       .slice(0, 60);
-  }, [workspaceFiles, attachSearch]);
+  }, [workspaceFiles, attachSearch, attachKind]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const isTr = lang === "tr";
@@ -908,6 +944,16 @@ export function App() {
     ];
 
     if (workspacePath) {
+      list.push({
+        id: "ws-inspect",
+        group: isTr ? "Klasör" : "Workspace",
+        label: isTr
+          ? `Aktif Klasörü Genel İncele (@workspace)`
+          : `Inspect Active Workspace (@workspace)`,
+        subtitle: workspaceBasename(workspacePath),
+        keywords: "inspect workspace folder audit tree overview incele klasor",
+        run: () => handleInspectWorkspace(),
+      });
       const appEntries: Array<{
         id: "vscode" | "cursor" | "unity" | "finder";
         label: string;
@@ -1057,6 +1103,7 @@ export function App() {
   }, [
     activeProfession,
     executionMode,
+    handleInspectWorkspace,
     handleOpenDesktopApp,
     handlePickFolder,
     handleUndoBatch,
@@ -1734,35 +1781,103 @@ export function App() {
               }}
               className="mx-auto max-w-[780px] rounded-2xl border border-strong bg-surface p-2.5 focus-within:border-lane-plan/80"
             >
-              {/* Attached Workspace Files Bar (@file context) */}
+              {/* Attached Workspace Folder & Files Bar (@workspace / @folder / @file) */}
               {(attachedFiles.length > 0 || attachPickerOpen) && (
                 <div className="mb-2 space-y-1.5 border-b border-subtle pb-2">
                   {attachedFiles.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
-                      {attachedFiles.map((rel) => (
-                        <span
-                          key={rel}
-                          className="inline-flex items-center gap-1 rounded-md border border-lane-think/40 bg-lane-think/10 px-2 py-0.5 font-mono text-[11px] text-lane-think"
-                        >
-                          <span>@{rel}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setAttachedFiles((prev) =>
-                                prev.filter((f) => f !== rel)
-                              )
-                            }
-                            className="text-ink-muted hover:text-lane-err"
+                      {attachedFiles.map((rel) => {
+                        const isWhole = rel === "@workspace";
+                        const isFolder = !isWhole && rel.endsWith("/");
+                        return (
+                          <span
+                            key={rel}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                              isWhole
+                                ? "border-lane-build/60 bg-lane-build/15 text-lane-build"
+                                : isFolder
+                                  ? "border-lane-plan/50 bg-lane-plan/10 text-lane-plan"
+                                  : "border-lane-think/40 bg-lane-think/10 text-lane-think"
+                            }`}
                           >
-                            ×
-                          </button>
-                        </span>
-                      ))}
+                            <span>
+                              {isWhole
+                                ? lang === "tr"
+                                  ? `📁 @workspace (${workspaceBasename(workspacePath) || "Tüm Klasör"})`
+                                  : `📁 @workspace (${workspaceBasename(workspacePath) || "Whole Folder"})`
+                                : isFolder
+                                  ? `📁 @${rel}`
+                                  : `@${rel}`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAttachedFiles((prev) =>
+                                  prev.filter((f) => f !== rel)
+                                )
+                              }
+                              className="text-ink-muted hover:text-lane-err"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   {attachPickerOpen && (
-                    <div className="space-y-1.5 rounded-lg border border-subtle bg-canvas p-1.5 font-mono text-[11px]">
-                      <div className="flex items-center gap-2 border-b border-subtle pb-1.5">
+                    <div className="space-y-1.5 rounded-lg border border-subtle bg-canvas p-2 font-mono text-[11px]">
+                      {/* Whole-Folder Hero Toggle + 1-Click Inspect */}
+                      {workspacePath && (
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-subtle pb-1.5">
+                          <button
+                            type="button"
+                            disabled={
+                              !attachedFiles.includes("@workspace") &&
+                              attachedFiles.length >= 6
+                            }
+                            onClick={() =>
+                              setAttachedFiles((prev) =>
+                                prev.includes("@workspace")
+                                  ? prev.filter((x) => x !== "@workspace")
+                                  : ["@workspace", ...prev]
+                              )
+                            }
+                            className={`flex min-w-0 flex-1 items-center justify-between rounded-md border px-2 py-1.5 text-left transition-colors ${
+                              attachedFiles.includes("@workspace")
+                                ? "border-lane-build/70 bg-lane-build/15 text-lane-build"
+                                : "border-subtle bg-surface text-ink-primary hover:border-lane-build/60"
+                            }`}
+                          >
+                            <span className="truncate font-semibold">
+                              {lang === "tr"
+                                ? `📁 @workspace — Tüm Klasörü Ekle (${workspaceBasename(workspacePath)})`
+                                : `📁 @workspace — Attach Whole Folder (${workspaceBasename(workspacePath)})`}
+                            </span>
+                            <span className="ml-2 shrink-0 text-[10px]">
+                              {attachedFiles.includes("@workspace")
+                                ? lang === "tr"
+                                  ? "✓ Eklendi"
+                                  : "✓ Added"
+                                : "+"}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={Boolean(activeRunId)}
+                            onClick={handleInspectWorkspace}
+                            className="shrink-0 rounded-md bg-lane-build px-2.5 py-1.5 font-sans text-[11px] font-semibold text-canvas hover:opacity-90 disabled:opacity-40"
+                          >
+                            {lang === "tr"
+                              ? "Klasörü İncele →"
+                              : "Inspect Folder →"}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Search + Kind Filter Tabs (All / Folders / Files) */}
+                      <div className="flex flex-wrap items-center gap-1.5 border-b border-subtle pb-1.5">
                         <input
                           autoFocus
                           type="text"
@@ -1770,50 +1885,97 @@ export function App() {
                           onChange={(e) => setAttachSearch(e.target.value)}
                           placeholder={
                             lang === "tr"
-                              ? "Dosya ara (derinlik 6, 500 dosyaya kadar)..."
-                              : "Filter workspace files (depth 6, up to 500 files)..."
+                              ? "Klasör veya dosya ara (derinlik 6)..."
+                              : "Filter folders or files (depth 6)..."
                           }
-                          className="min-w-0 flex-1 bg-transparent px-1 text-[11px] text-ink-primary placeholder:text-ink-muted focus:outline-none"
+                          className="min-w-[140px] flex-1 bg-transparent px-1 text-[11px] text-ink-primary placeholder:text-ink-muted focus:outline-none"
                         />
-                        <span className="shrink-0 text-[10px] text-ink-muted">
-                          {filteredAttachableFiles.length}
-                        </span>
+                        <div className="flex items-center gap-0.5 rounded-md border border-subtle bg-surface p-0.5 text-[10px]">
+                          {(
+                            [
+                              {
+                                id: "all",
+                                label: lang === "tr" ? "Tümü" : "All",
+                              },
+                              {
+                                id: "folders",
+                                label:
+                                  lang === "tr"
+                                    ? `Klasörler (${folderEntriesCount})`
+                                    : `Folders (${folderEntriesCount})`,
+                              },
+                              {
+                                id: "files",
+                                label:
+                                  lang === "tr"
+                                    ? `Dosyalar (${fileEntriesCount})`
+                                    : `Files (${fileEntriesCount})`,
+                              },
+                            ] as const
+                          ).map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setAttachKind(tab.id)}
+                              className={`rounded px-1.5 py-0.5 ${
+                                attachKind === tab.id
+                                  ? "bg-elevated text-ink-primary"
+                                  : "text-ink-muted hover:text-ink-primary"
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <div className="max-h-36 overflow-y-auto">
-                        {filteredAttachableFiles.length === 0 ? (
+
+                      <div className="max-h-40 overflow-y-auto">
+                        {filteredAttachableItems.length === 0 ? (
                           <div className="px-2 py-2 text-[10.5px] text-ink-muted">
                             {workspacePath
                               ? lang === "tr"
-                                ? "Eşleşen dosya yok."
-                                : "No matching files."
+                                ? "Eşleşen klasör veya dosya yok."
+                                : "No matching folders or files."
                               : lang === "tr"
-                                ? "Dosya eklemek için önce klasör seçin (⌘O)."
+                                ? "Klasör veya dosya eklemek için önce klasör seçin (⌘O)."
                                 : "Select a workspace folder first (⌘O)."}
                           </div>
                         ) : (
-                          filteredAttachableFiles.map((f) => {
-                            const picked = attachedFiles.includes(f.relPath);
+                          filteredAttachableItems.map((f) => {
+                            const token = f.isDir ? `${f.relPath}/` : f.relPath;
+                            const picked = attachedFiles.includes(token);
                             return (
                               <button
-                                key={f.relPath}
+                                key={token}
                                 type="button"
                                 disabled={!picked && attachedFiles.length >= 6}
                                 onClick={() =>
                                   setAttachedFiles((prev) =>
                                     picked
-                                      ? prev.filter((x) => x !== f.relPath)
-                                      : [...prev, f.relPath]
+                                      ? prev.filter((x) => x !== token)
+                                      : [...prev, token]
                                   )
                                 }
                                 className={`flex w-full items-center justify-between rounded px-2 py-1 text-left ${
                                   picked
-                                    ? "bg-lane-think/15 text-lane-think"
+                                    ? f.isDir
+                                      ? "bg-lane-plan/15 text-lane-plan"
+                                      : "bg-lane-think/15 text-lane-think"
                                     : "text-ink-secondary hover:bg-elevated"
                                 }`}
                               >
-                                <span className="truncate">{f.relPath}</span>
+                                <span className="truncate">
+                                  {f.isDir ? "📁 " : ""}
+                                  {token}
+                                </span>
                                 <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
-                                  {picked ? "✓" : "+"}
+                                  {picked
+                                    ? "✓"
+                                    : f.isDir
+                                      ? lang === "tr"
+                                        ? "+ klasör"
+                                        : "+ folder"
+                                      : "+"}
                                 </span>
                               </button>
                             );
@@ -1893,12 +2055,28 @@ export function App() {
                     }`}
                     title={
                       lang === "tr"
-                        ? "Aktif klasörden en fazla 6 dosya ekle"
-                        : "Attach up to 6 workspace files as context"
+                        ? "Tüm klasörü (@workspace), alt klasörleri veya dosyaları bağlama ekle"
+                        : "Attach whole workspace (@workspace), subfolders, or files as context"
                     }
                   >
-                    + @file{attachedFiles.length > 0 ? ` (${attachedFiles.length})` : ""}
+                    {lang === "tr" ? "+ @Klasör / Dosya" : "+ @Folder / File"}
+                    {attachedFiles.length > 0 ? ` (${attachedFiles.length})` : ""}
                   </button>
+
+                  {workspacePath && !activeRunId && (
+                    <button
+                      type="button"
+                      onClick={handleInspectWorkspace}
+                      className="h-7 rounded-lg border border-lane-build/50 bg-lane-build/10 px-2 text-[11px] font-medium text-lane-build transition-colors hover:bg-lane-build/20"
+                      title={
+                        lang === "tr"
+                          ? "Seçili klasörün tamamını (@workspace) tek tıkla incelet"
+                          : "Inspect the entire active workspace (@workspace) in one click"
+                      }
+                    >
+                      {lang === "tr" ? "Klasörü İncele" : "Inspect Folder"}
+                    </button>
+                  )}
 
                   {projectRulesFile && (
                     <span

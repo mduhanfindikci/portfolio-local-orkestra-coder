@@ -1,7 +1,7 @@
 # Portfolio Local Orkestra Coder
 
 **Native macOS Desktop Orchestrator (Rust `crates/plm-core` + Tauri v2 + React/Vite) built around five core engineering primitives:**
-1. **Workspace-First Hub (`⌘O`), Desktop-Default Finder Picker & Hardened Git Status** with strict **Workspace Trust** (zero silent folder auto-authorization on startup), 1-click recent workspaces, auto-loaded project rules (`.orkestra/rules.md` / `CLAUDE.md`), and deep searchable `@file` context (depth 6, up to 500 files, skipping Unity `Library/` and build caches).
+1. **Workspace-First Hub (`⌘O`), Desktop-Default Finder Picker & Hardened Git Status** with strict **Workspace Trust** (zero silent folder auto-authorization on startup), 1-click recent workspaces, auto-loaded project rules (`.orkestra/rules.md` / `CLAUDE.md`), and deep searchable **`@workspace` (whole folder) / `@folder/` / `@file`** context (depth 6, up to 500 files, skipping Unity `Library/` and build caches).
 2. **In-Chat Model, Context (`num_ctx`) & Per-Stage Routing (`Planner → Critic → Builder → Format Check`)** for local Ollama models (`8K / 16K / 32K` context + real measured `tok/s` from Ollama `eval_count`/`eval_duration`) and whitelisted CLI tools, with bounded Critic↔Builder refinement and `< 24 GB` unified-memory swap guards.
 3. **Zed-Style Editable Diff Review & Atomic Batch SHA-256 Rollback** with live debounced Rust Unified Diff, symlink/traversal defense, Unix permission preservation, and multi-turn `batch_id` undo.
 4. **Universal Pure-Rust Stdio MCP Client (`mcp_client.rs`)** connecting to Unity MCP, Blender MCP, or custom local MCP servers with mid-run pause/resume approval gates (never auto-trusting `readOnlyHint`).

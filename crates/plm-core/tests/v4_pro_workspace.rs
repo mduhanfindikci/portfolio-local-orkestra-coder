@@ -6,7 +6,10 @@ use plm_core::ollama::{
     build_chat_request_json, clamp_context_window, compute_tokens_per_sec, parse_stream_chunk_line,
     OllamaMessage, OllamaOutput, OllamaTelemetryAccum,
 };
-use plm_core::orchestrator::{format_project_rules_for_system, load_project_rules};
+use plm_core::orchestrator::{
+    build_compact_workspace_map, format_project_rules_for_system, load_attached_context,
+    load_project_rules,
+};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -256,6 +259,55 @@ async fn discovery_without_workspace_override_returns_empty_workspace_path() {
         snap.workspace_path.is_empty(),
         "discovery must never fabricate ~/Projeler or $HOME as workspace_path"
     );
+}
+
+#[test]
+fn attached_context_supports_whole_workspace_overview_subfolders_and_compact_map() {
+    let ws = make_temp_dir("workspace-attach");
+    let outside = make_temp_dir("workspace-attach-out");
+    fs::write(outside.join("secret.txt"), "TOP_SECRET").unwrap();
+
+    fs::create_dir_all(ws.join("src/engine")).unwrap();
+    fs::write(
+        ws.join("README.md"),
+        "# My Cool App\nArchitecture overview.",
+    )
+    .unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() { println!(\"hello\"); }").unwrap();
+    fs::write(ws.join("src/engine/core.rs"), "pub fn tick() -> u32 { 42 }").unwrap();
+    symlink(outside.join("secret.txt"), ws.join("src/leak.rs")).unwrap();
+
+    // 1. Compact workspace map stays <= 2.5 KB and lists real tree without symlinks.
+    let compact = build_compact_workspace_map(ws.to_str().unwrap());
+    assert!(compact.contains("README.md"));
+    assert!(compact.contains("src/engine/core.rs"));
+    assert!(!compact.contains("leak.rs"));
+    assert!(compact.len() <= 3000);
+
+    // 2. `@workspace` attaches whole project tree + key files (README.md, Cargo.toml, src/main.rs).
+    let whole = load_attached_context(ws.to_str().unwrap(), &["@workspace".to_string()]);
+    assert!(whole.contains("WORKSPACE TREE"));
+    assert!(whole.contains("src/engine/core.rs"));
+    assert!(whole.contains("Architecture overview."));
+    assert!(whole.contains("name = \"demo\""));
+    assert!(!whole.contains("TOP_SECRET"));
+
+    // 3. Subfolder attachment (`src/`) lists and reads files strictly inside `src/`, blocking traversal & symlinks.
+    let sub = load_attached_context(
+        ws.to_str().unwrap(),
+        &[
+            "src/".to_string(),
+            "../outside/".to_string(),
+            ".git/".to_string(),
+        ],
+    );
+    assert!(sub.contains("ATTACHED FOLDER: src/"));
+    assert!(sub.contains("pub fn tick() -> u32 { 42 }"));
+    assert!(!sub.contains("TOP_SECRET"));
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&outside);
 }
 
 #[test]
