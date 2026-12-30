@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { UI_TEXT, type Lang } from "../lib/i18n";
 import {
   ALL_PROFESSIONS,
   SECTORS,
   type ProfessionOption,
 } from "../lib/professions";
+import { normalizeSearchText } from "../lib/v4Helpers";
 
 interface ProfessionModalProps {
   lang: Lang;
@@ -25,15 +26,21 @@ export function ProfessionModal({
   const [query, setQuery] = useState("");
   const [sectorId, setSectorId] = useState<string>("ALL");
 
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+    }
+  }, [open]);
+
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = normalizeSearchText(query.trim());
     return ALL_PROFESSIONS.filter((p) => {
       if (sectorId !== "ALL" && p.sectorId !== sectorId) return false;
       if (!q) return true;
       return (
-        p.name.toLowerCase().includes(q) ||
-        p.sectorLabelTr.toLowerCase().includes(q) ||
-        p.sectorLabelEn.toLowerCase().includes(q)
+        normalizeSearchText(p.name).includes(q) ||
+        normalizeSearchText(p.sectorLabelTr).includes(q) ||
+        normalizeSearchText(p.sectorLabelEn).includes(q)
       );
     });
   }, [query, sectorId]);
@@ -44,6 +51,7 @@ export function ProfessionModal({
     <div
       role="dialog"
       aria-modal="true"
+      aria-label={t.profModalTitle}
       onClick={onClose}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
     >

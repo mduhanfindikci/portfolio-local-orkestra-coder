@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Lang } from "../lib/i18n";
+import { parseShellStyleArgs } from "../lib/v4Helpers";
 import type {
   McpServerConfig,
   McpServerStatus,
@@ -89,6 +90,7 @@ export function McpAppsPanel({
   const [editCmd, setEditCmd] = useState("");
   const [editArgs, setEditArgs] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [runningTool, setRunningTool] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Manual tool runner confirmation state
@@ -99,11 +101,23 @@ export function McpAppsPanel({
   } | null>(null);
   const [toolResult, setToolResult] = useState<McpToolCallResult | null>(null);
 
+  const formatArgsForInput = (args: string[]) =>
+    args
+      .map((a) => (/[\s"'\\]/.test(a) ? JSON.stringify(a) : a))
+      .join(" ");
+
+  const resetForm = () => {
+    setEditId("");
+    setEditName("");
+    setEditCmd("");
+    setEditArgs("");
+  };
+
   const loadTemplate = (cfg: McpServerConfig) => {
     setEditId(cfg.id);
     setEditName(cfg.name);
     setEditCmd(cfg.command);
-    setEditArgs(cfg.args.join(" "));
+    setEditArgs(formatArgsForInput(cfg.args));
     setFormOpen(true);
   };
 
@@ -116,10 +130,7 @@ export function McpAppsPanel({
       return;
     }
     const existing = servers.find((s) => s.id === editId.trim());
-    const args = editArgs
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
+    const args = parseShellStyleArgs(editArgs);
     const commandOrArgsChanged =
       !existing ||
       existing.command !== editCmd.trim() ||
@@ -135,6 +146,7 @@ export function McpAppsPanel({
           ? []
           : (existing?.autoApprovedTools ?? []),
       });
+      resetForm();
       setFormOpen(false);
     } catch (e) {
       setErrorMsg(String(e));
@@ -145,11 +157,16 @@ export function McpAppsPanel({
     server: McpServerConfig,
     toolName: string
   ) => {
+    setErrorMsg(null);
     const exists = server.autoApprovedTools.includes(toolName);
     const next = exists
       ? server.autoApprovedTools.filter((t) => t !== toolName)
       : [...server.autoApprovedTools, toolName];
-    await onSaveServer({ ...server, autoApprovedTools: next });
+    try {
+      await onSaveServer({ ...server, autoApprovedTools: next });
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
   };
 
   return (
@@ -270,7 +287,11 @@ export function McpAppsPanel({
             />
             <input
               type="text"
-              placeholder={isTr ? "Argümanlar (boşlukla ayrılmış)" : "Args (space-separated)"}
+              placeholder={
+                isTr
+                  ? 'Argümanlar (tırnaklı boşluk destekli, örn. --dir "/Users/me/My App")'
+                  : 'Args (quoted spaces supported, e.g. --dir "/Users/me/My App")'
+              }
               value={editArgs}
               onChange={(e) => setEditArgs(e.target.value)}
               className="w-full rounded border border-subtle bg-input px-2 py-1 font-mono text-[11px] text-ink-primary"
@@ -278,7 +299,10 @@ export function McpAppsPanel({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setFormOpen(false)}
+                onClick={() => {
+                  resetForm();
+                  setFormOpen(false);
+                }}
                 className="rounded border border-subtle px-2.5 py-1 text-[11px] text-ink-secondary"
               >
                 {isTr ? "İptal" : "Cancel"}
@@ -298,7 +322,9 @@ export function McpAppsPanel({
         {confirmTool && (
           <div
             role="alertdialog"
-            aria-modal="true"
+            aria-label={
+              isTr ? "MCP Araç Çalıştırma Onayı" : "Confirm MCP Tool Execution"
+            }
             className="space-y-2 rounded-lg border border-lane-plan/60 bg-lane-plan/10 p-2.5 text-[11px]"
           >
             <div className="font-semibold text-lane-plan">
@@ -325,10 +351,22 @@ export function McpAppsPanel({
               </button>
               <button
                 type="button"
+                disabled={runningTool}
                 onClick={async () => {
                   const req = confirmTool;
+                  try {
+                    JSON.parse(req.argsJson || "{}");
+                  } catch {
+                    setErrorMsg(
+                      isTr
+                        ? "Geçersiz JSON argümanı — lütfen geçerli bir JSON nesnesi girin."
+                        : "Invalid JSON arguments — please enter a valid JSON object."
+                    );
+                    return;
+                  }
                   setConfirmTool(null);
                   setErrorMsg(null);
+                  setRunningTool(true);
                   try {
                     const res = await onCallMcpTool(
                       req.serverId,
@@ -339,20 +377,43 @@ export function McpAppsPanel({
                     setToolResult(res);
                   } catch (e) {
                     setErrorMsg(String(e));
+                  } finally {
+                    setRunningTool(false);
                   }
                 }}
-                className="rounded bg-lane-plan px-3 py-1 font-semibold text-canvas"
+                className="rounded bg-lane-plan px-3 py-1 font-semibold text-canvas disabled:opacity-40"
               >
-                {isTr ? "Onayla ve Çalıştır" : "Confirm & Run"}
+                {runningTool
+                  ? isTr
+                    ? "Çalışıyor..."
+                    : "Running..."
+                  : isTr
+                    ? "Onayla ve Çalıştır"
+                    : "Confirm & Run"}
               </button>
             </div>
           </div>
         )}
 
+        {runningTool && (
+          <div className="rounded-lg border border-lane-think/40 bg-lane-think/10 px-2.5 py-1.5 font-mono text-[10.5px] text-lane-think">
+            {isTr ? "MCP aracı çalıştırılıyor..." : "Running MCP tool..."}
+          </div>
+        )}
+
         {toolResult && (
-          <pre className="max-h-36 overflow-auto rounded-lg border border-subtle bg-input p-2 font-mono text-[10.5px] text-ink-secondary">
-            {`[${toolResult.isError ? "ERR" : "OK"}] ${toolResult.serverId}:${toolResult.toolName}\n${toolResult.output}`}
-          </pre>
+          <div className="space-y-1">
+            {toolResult.truncated && (
+              <div className="rounded border border-lane-plan/50 bg-lane-plan/10 px-2 py-1 text-[10.5px] text-lane-plan">
+                {isTr
+                  ? "⚠ Araç çıktısı boyut sınırı nedeniyle kırpıldı."
+                  : "⚠ Tool output was truncated at the safety size limit."}
+              </div>
+            )}
+            <pre className="max-h-36 overflow-auto rounded-lg border border-subtle bg-input p-2 font-mono text-[10.5px] text-ink-secondary">
+              {`[${toolResult.isError ? "ERR" : "OK"}] ${toolResult.serverId}:${toolResult.toolName}\n${toolResult.output}`}
+            </pre>
+          </div>
         )}
 
         {/* Saved Server List */}
@@ -390,19 +451,34 @@ export function McpAppsPanel({
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={busyId === srv.id}
+                        onClick={() => loadTemplate(srv)}
+                        className="rounded border border-subtle px-1.5 py-0.5 text-[10.5px] text-ink-secondary hover:border-strong hover:text-ink-primary disabled:opacity-40"
+                        title={isTr ? "Sunucuyu düzenle" : "Edit server"}
+                        aria-label={
+                          isTr ? `${srv.name} sunucusunu düzenle` : `Edit ${srv.name}`
+                        }
+                      >
+                        ✎
+                      </button>
                       {connected ? (
                         <button
                           type="button"
                           disabled={busyId === srv.id}
                           onClick={async () => {
                             setBusyId(srv.id);
+                            setErrorMsg(null);
                             try {
                               await onDisconnectServer(srv.id);
+                            } catch (e) {
+                              setErrorMsg(String(e));
                             } finally {
                               setBusyId(null);
                             }
                           }}
-                          className="rounded border border-lane-err/50 bg-lane-err/10 px-2 py-0.5 text-[10.5px] text-lane-err"
+                          className="rounded border border-lane-err/50 bg-lane-err/10 px-2 py-0.5 text-[10.5px] text-lane-err disabled:opacity-40"
                         >
                           {isTr ? "Kes" : "Disconnect"}
                         </button>
@@ -421,7 +497,7 @@ export function McpAppsPanel({
                               setBusyId(null);
                             }
                           }}
-                          className="rounded border border-lane-build/60 bg-lane-build/10 px-2 py-0.5 text-[10.5px] text-lane-build"
+                          className="rounded border border-lane-build/60 bg-lane-build/10 px-2 py-0.5 text-[10.5px] text-lane-build disabled:opacity-40"
                         >
                           {busyId === srv.id
                             ? "..."
@@ -432,14 +508,45 @@ export function McpAppsPanel({
                       )}
                       <button
                         type="button"
-                        onClick={() => void onDeleteServer(srv.id)}
-                        className="rounded border border-subtle px-1.5 py-0.5 text-[10.5px] text-ink-muted hover:text-lane-err"
+                        disabled={busyId === srv.id}
+                        onClick={async () => {
+                          setBusyId(srv.id);
+                          setErrorMsg(null);
+                          try {
+                            await onDeleteServer(srv.id);
+                          } catch (e) {
+                            setErrorMsg(String(e));
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                        className="rounded border border-subtle px-1.5 py-0.5 text-[10.5px] text-ink-muted hover:text-lane-err disabled:opacity-40"
                         title={isTr ? "Sil" : "Delete"}
+                        aria-label={
+                          isTr ? `${srv.name} sunucusunu sil` : `Delete ${srv.name}`
+                        }
                       >
                         ×
                       </button>
                     </div>
                   </div>
+
+                  {live?.lastError && (
+                    <div className="rounded border border-lane-err/40 bg-lane-err/10 px-2 py-1 font-mono text-[10px] text-lane-err">
+                      {live.lastError}
+                    </div>
+                  )}
+
+                  {live && live.stderrTail.length > 0 && (
+                    <details className="rounded border border-subtle bg-input px-2 py-1 text-[10px] text-ink-muted">
+                      <summary className="cursor-pointer font-mono hover:text-ink-secondary">
+                        stderr ({live.stderrTail.length})
+                      </summary>
+                      <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-ink-secondary">
+                        {live.stderrTail.join("\n")}
+                      </pre>
+                    </details>
+                  )}
 
                   {connected && live && (
                     <div className="space-y-1.5 border-t border-subtle pt-2">

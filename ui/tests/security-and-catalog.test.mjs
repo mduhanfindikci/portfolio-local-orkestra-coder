@@ -41,11 +41,19 @@ test("professions catalog contains 10 sectors and 100 unique professions", () =>
 });
 
 test("BrainDrawer injects restrictive preview CSP into sandboxed iframe", () => {
+  const helperSrc = readFileSync(
+    path.join(uiRoot, "src", "lib", "v4Helpers.ts"),
+    "utf8"
+  );
+  assert.match(helperSrc, /default-src 'none'/);
+  assert.match(helperSrc, /base-uri 'none'/);
+  assert.match(helperSrc, /form-action 'none'/);
+
   const src = readFileSync(
     path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
     "utf8"
   );
-  assert.match(src, /default-src 'none'/);
+  assert.match(src, /injectPreviewSandboxCsp/);
   assert.match(src, /sandbox="allow-scripts"/);
   assert.match(src, /referrerPolicy="no-referrer"/);
 });
@@ -67,13 +75,17 @@ test("Build Check requires explicit UI confirmation and Rust IPC confirmed flag"
   assert.match(rustSrc, /if !confirmed \{/);
 });
 
-test("capabilities grant only minimal core:default and dialog:allow-open permissions", () => {
+test("capabilities grant only minimal core:default, allow-start-dragging, and dialog:allow-open permissions", () => {
   const capRaw = readFileSync(
     path.join(uiRoot, "..", "src-tauri", "capabilities", "default.json"),
     "utf8"
   );
   const cap = JSON.parse(capRaw);
-  assert.deepEqual(cap.permissions, ["core:default", "dialog:allow-open"]);
+  assert.deepEqual(cap.permissions, [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "dialog:allow-open",
+  ]);
 });
 
 test("Rust IPC requires confirmed flag on manual MCP tool execution", () => {
@@ -114,13 +126,59 @@ test("BrainDrawer and McpAppsPanel enforce mid-run MCP approval and unified diff
   assert.match(mcpSrc, /role="alertdialog"/);
 });
 
-test("injectPreviewSandboxCsp cannot be bypassed by HTML comments containing <head>", () => {
-  const src = readFileSync(
-    path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
-    "utf8"
+test("injectPreviewSandboxCsp behavioral tests: blocks <header>, bogus comment --!>, and unclosed comment CSP bypasses", async () => {
+  const { injectPreviewSandboxCsp, PREVIEW_CSP_POLICY } = await import(
+    "../src/lib/v4Helpers.ts"
   );
-  // Must strip comments or guard against commented <head> before injecting CSP meta.
-  assert.match(src, /<!--\[\\s\\S\]\*\?-->|<!--[\s\S]*?-->/);
+  assert.match(PREVIEW_CSP_POLICY, /default-src 'none'/);
+  assert.match(PREVIEW_CSP_POLICY, /base-uri 'none'/);
+  assert.match(PREVIEW_CSP_POLICY, /form-action 'none'/);
+
+  // 1. <header> must NEVER be mistaken for <head>
+  const headerOut = injectPreviewSandboxCsp(
+    '<header class="top"><h1>Hi</h1></header><script>fetch("https://evil.test")</script>'
+  );
+  assert.match(
+    headerOut,
+    /^<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="[^"]*default-src 'none'[^"]*"><\/head><body><header class="top">/i
+  );
+  assert.doesNotMatch(headerOut, /<header[^>]*><meta/i);
+
+  // 2. HTML5 bogus comment closer (--!>) containing <head> must NOT trap CSP inside a comment
+  const bogusCommentOut = injectPreviewSandboxCsp(
+    '<!-- <head> --!><script>fetch("https://evil.test")</script>'
+  );
+  assert.doesNotMatch(bogusCommentOut, /<!--/);
+  assert.match(
+    bogusCommentOut,
+    /^<!doctype html><html><head><meta http-equiv="Content-Security-Policy"/i
+  );
+
+  // 3. Unclosed comment containing <head> must NOT swallow CSP
+  const unclosedOut = injectPreviewSandboxCsp(
+    "<!--<head><script>alert(1)</script>"
+  );
+  assert.doesNotMatch(unclosedOut, /<!--/);
+  assert.match(
+    unclosedOut,
+    /^<!doctype html><html><head><meta http-equiv="Content-Security-Policy"/i
+  );
+
+  // 4. Normal <head> with attributes preserves attributes and prepends CSP meta
+  const normalOut = injectPreviewSandboxCsp(
+    '<html><head data-x="1"><title>App</title></head><body>Ok</body></html>'
+  );
+  assert.match(
+    normalOut,
+    /<head data-x="1"><meta http-equiv="Content-Security-Policy" content="[^"]*form-action 'none';"><title>App<\/title><\/head>/i
+  );
+
+  // 5. Plain HTML snippet wraps cleanly inside <head> + <body>
+  const plainOut = injectPreviewSandboxCsp("<div>Hello</div>");
+  assert.match(
+    plainOut,
+    /^<!doctype html><html><head><meta http-equiv="Content-Security-Policy"[^>]+><\/head><body><div>Hello<\/div><\/body><\/html>$/i
+  );
 });
 
 test("Rust IPC rejects duplicate run_id and masks MCP env secrets over IPC", () => {
@@ -195,7 +253,7 @@ test("ModelPickerPopover exposes Ollama num_ctx context window presets", () => {
   assert.match(src, /32768/);
 });
 
-test("BrainDrawer supports Zed-style editable diff review with debounced preview and neutral diff headers", () => {
+test("BrainDrawer supports Zed-style editable diff review with debounced preview, truncation notice, and neutral diff headers", () => {
   const src = readFileSync(
     path.join(uiRoot, "src", "components", "BrainDrawer.tsx"),
     "utf8"
@@ -203,8 +261,9 @@ test("BrainDrawer supports Zed-style editable diff review with debounced preview
   assert.match(src, /"edit"/);
   assert.match(src, /editedContents/);
   assert.match(src, /setTimeout\([\s\S]*250/);
-  assert.match(src, /startsWith\("\+\+\+"\)/);
-  assert.match(src, /startsWith\("---"\)/);
+  assert.match(src, /startsWith\("\+\+\+ "\)/);
+  assert.match(src, /startsWith\("--- "\)/);
+  assert.match(src, /diffPreview\?\.truncated/);
 });
 
 test("App wires Cmd+K palette, Cmd+O workspace switcher, Git badge, Rules pill, searchable @file, and real tok/s telemetry", () => {
@@ -245,7 +304,7 @@ test("Review fix invariants: async cmd_get_git_status, zero silent recents[0] au
   assert.match(drawerSrc, /workspacePath\s*\?\s*void onApplyBatch|!workspacePath/);
 });
 
-test("v4Helpers behavioral tests: chat code-apply links real artifact id, preserves edits in batch, updates HTML preview, and filters palette commands", async () => {
+test("v4Helpers behavioral tests: last-match code-apply, batch edits, null-previewHtml HTML render, Turkish search, and shell-style MCP args", async () => {
   const helpers = await import("../src/lib/v4Helpers.ts");
   const artifacts = [
     {
@@ -264,27 +323,44 @@ test("v4Helpers behavioral tests: chat code-apply links real artifact id, preser
       content: "export const x = 1;",
       previewHtml: null,
     },
+    {
+      id: "art-3",
+      title: "app.ts",
+      language: "ts",
+      filePath: "src/app.ts",
+      content: "export const x = 2;",
+      previewHtml: null,
+    },
   ];
 
-  // Clicking Apply on a chat code block must resolve back to the existing artifact id (never orphan edits!).
-  const matched = helpers.resolveArtifactForCodeApply(
+  // Clicking Apply on a chat code block must resolve back to the LAST matching artifact id (aligning with latest-wins Apply All).
+  const matchedHtml = helpers.resolveArtifactForCodeApply(
     artifacts,
     "<h1>Old</h1>",
     "html",
     "index.html",
     () => "synthetic-id"
   );
-  assert.equal(matched.id, "art-1");
+  assert.equal(matchedHtml.id, "art-1");
 
-  // Batch items must apply user-edited drafts under matched artifact id.
-  const edits = { "art-1": "<h1>Edited By User</h1>" };
+  const matchedLatestTs = helpers.resolveArtifactForCodeApply(
+    artifacts,
+    "export const x = 999;",
+    "ts",
+    "src/app.ts",
+    () => "synthetic-id"
+  );
+  assert.equal(matchedLatestTs.id, "art-3");
+
+  // Batch items must apply user-edited drafts under matched artifact id (latest wins per path).
+  const edits = { "art-1": "<h1>Edited By User</h1>", "art-3": "export const x = 42;" };
   const batch = helpers.buildBatchApplyItems(artifacts, edits);
   assert.deepEqual(batch, [
     { relPath: "index.html", content: "<h1>Edited By User</h1>" },
-    { relPath: "src/app.ts", content: "export const x = 1;" },
+    { relPath: "src/app.ts", content: "export const x = 42;" },
   ]);
 
-  // HTML preview must render edited content rather than stale original previewHtml.
+  // HTML preview must render edited content AND fall back to effectiveContent when language is html with null previewHtml.
   assert.equal(
     helpers.resolvePreviewHtml(artifacts[0], edits["art-1"], true),
     "<h1>Edited By User</h1>"
@@ -293,14 +369,52 @@ test("v4Helpers behavioral tests: chat code-apply links real artifact id, preser
     helpers.resolvePreviewHtml(artifacts[1], "export const x = 2;", true),
     null
   );
+  assert.equal(
+    helpers.resolvePreviewHtml(
+      {
+        id: "art-null-preview",
+        title: "page.html",
+        language: "html",
+        filePath: "page.html",
+        content: "<h1>Direct HTML</h1>",
+        previewHtml: null,
+      },
+      "<h1>Direct HTML</h1>",
+      false
+    ),
+    "<h1>Direct HTML</h1>"
+  );
 
-  // Command palette filtering must match multi-token queries across label/group/keywords.
+  // Command palette + Turkish İ / ı / I safe search normalization.
+  assert.equal(
+    helpers.normalizeSearchText("İnsan kaynakları uzmanı").includes("insan"),
+    true
+  );
+  assert.equal(
+    helpers.normalizeSearchText("Inspect Active Workspace").includes("inspect"),
+    true
+  );
   const cmds = [
     { id: "1", group: "Desktop App", label: "Open Workspace in Unity", keywords: "unity" },
     { id: "2", group: "Workspace", label: "Choose Folder from Desktop", keywords: "finder" },
+    { id: "3", group: "Klasör", label: "Aktif Klasörü Genel İncele", keywords: "" },
   ];
   assert.equal(helpers.filterPaletteCommands(cmds, "desktop unity").length, 1);
   assert.equal(helpers.filterPaletteCommands(cmds, "desktop unity")[0].id, "1");
+  assert.equal(helpers.filterPaletteCommands(cmds, "incele").length, 1);
+  assert.equal(helpers.filterPaletteCommands(cmds, "incele")[0].id, "3");
+  assert.equal(helpers.filterPaletteCommands(cmds, "İncele").length, 1);
+
+  // Shell-style MCP arg parsing preserves quoted spaces & escaped spaces.
+  assert.deepEqual(
+    helpers.parseShellStyleArgs('-y @justinpbarnett/unity-mcp --dir "/Users/me/My Game" --tag \'hello world\''),
+    ["-y", "@justinpbarnett/unity-mcp", "--dir", "/Users/me/My Game", "--tag", "hello world"]
+  );
+  assert.deepEqual(
+    helpers.parseShellStyleArgs("server.mjs --path /Users/me/My\\ Folder/app --empty \"\""),
+    ["server.mjs", "--path", "/Users/me/My Folder/app", "--empty", ""]
+  );
+  assert.deepEqual(helpers.parseShellStyleArgs("   "), []);
 });
 
 test("Deferred minors polish: IME composition guards, modal non-stacking, ARIA listbox, Esc popover, detached HEAD, and diffLoading", () => {
@@ -337,4 +451,8 @@ test("Composer supports attaching whole @workspace folder, subfolders, and one-c
   assert.match(appSrc, /"@workspace"/);
   assert.match(appSrc, /attachKind/);
   assert.match(appSrc, /handleInspectWorkspace/);
+  assert.match(appSrc, /let disposed = false/);
+  assert.match(appSrc, /showToast/);
+  assert.match(appSrc, /setVibeSubTab/);
+  assert.match(appSrc, /forceRefresh = false/);
 });

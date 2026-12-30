@@ -50,6 +50,12 @@ export function ModelPickerPopover({
   const isTr = lang === "tr";
 
   useEffect(() => {
+    if (!open || executionMode !== "workspace_autonomous") {
+      setConfirmAutoBuild(false);
+    }
+  }, [open, executionMode, autoBuildCheckConfirmed]);
+
+  useEffect(() => {
     if (!open) return;
     const onDocClick = (e: MouseEvent) => {
       if (
@@ -82,12 +88,19 @@ export function ModelPickerPopover({
     preferredModel.startsWith("cli:") ||
     Boolean(stageModels.builder?.startsWith("cli:"));
 
+  const fallbackLocal = preferredModel.startsWith("ollama:")
+    ? preferredModel
+    : null;
   const distinctLocalSelected = new Set(
-    [stageModels.planner, stageModels.critic, stageModels.builder].filter(
-      (x): x is string => Boolean(x && x.startsWith("ollama:"))
-    )
+    [
+      stageModels.planner || fallbackLocal,
+      stageModels.critic || fallbackLocal,
+      stageModels.builder || fallbackLocal,
+    ].filter((x): x is string => Boolean(x && x.startsWith("ollama:")))
   ).size;
   const showRamSwapWarning = memoryGb > 0 && memoryGb < 24 && distinctLocalSelected >= 2;
+  const showHighCtxRamWarning =
+    memoryGb > 0 && memoryGb < 24 && Boolean(contextWindow && contextWindow >= 16384);
 
   const activeButtonLabel = hasCustomStages
     ? isTr
@@ -103,6 +116,8 @@ export function ModelPickerPopover({
     <div ref={containerRef} className="relative">
       <button
         type="button"
+        aria-expanded={open}
+        aria-haspopup="dialog"
         onClick={() => setOpen((v) => !v)}
         className={`flex h-7 items-center gap-1.5 rounded-lg border px-2 font-mono text-[11px] transition-colors ${
           executionMode === "workspace_autonomous"
@@ -128,7 +143,7 @@ export function ModelPickerPopover({
       </button>
 
       {open && (
-        <div className="absolute bottom-9 left-0 z-40 w-[340px] rounded-xl border border-strong bg-surface p-3 shadow-2xl">
+        <div className="absolute bottom-9 left-0 z-40 max-h-[75vh] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-strong bg-surface p-3 shadow-2xl">
           {/* Quick Single-Model List */}
           <div className="flex items-center justify-between text-[11px] font-semibold text-ink-secondary">
             <span>{isTr ? "Sohbet Modeli Seç" : "Select Chat Model"}</span>
@@ -359,10 +374,20 @@ export function ModelPickerPopover({
               ))}
             </div>
             {contextWindow && contextWindow >= 16384 && (
-              <div className="text-[10px] text-ink-muted">
-                {isTr
-                  ? "Büyük num_ctx KV-cache RAM kullanımını artırır."
-                  : "Larger num_ctx increases Apple Silicon KV-cache RAM."}
+              <div
+                className={
+                  showHighCtxRamWarning
+                    ? "rounded-md border border-lane-plan/50 bg-lane-plan/10 px-2 py-1 text-[10px] text-lane-plan"
+                    : "text-[10px] text-ink-muted"
+                }
+              >
+                {showHighCtxRamWarning
+                  ? isTr
+                    ? `⚠ ${memoryGb} GB RAM'de ${Math.round(contextWindow / 1024)}K num_ctx yüksek KV-cache bellek baskısı oluşturabilir.`
+                    : `⚠ ${Math.round(contextWindow / 1024)}K num_ctx on ${memoryGb} GB RAM may cause heavy KV-cache memory pressure.`
+                  : isTr
+                    ? "Büyük num_ctx KV-cache RAM kullanımını artırır."
+                    : "Larger num_ctx increases Apple Silicon KV-cache RAM."}
               </div>
             )}
           </div>
@@ -376,6 +401,7 @@ export function ModelPickerPopover({
               <button
                 type="button"
                 onClick={() => {
+                  setConfirmAutoBuild(false);
                   onExecutionModeChange("approved");
                   onAutoBuildCheckChange(false);
                 }}
@@ -448,6 +474,11 @@ export function ModelPickerPopover({
                 {confirmAutoBuild && !autoBuildCheckConfirmed && (
                   <div
                     role="alertdialog"
+                    aria-label={
+                      isTr
+                        ? "Döngü İçi Derleme Kontrolü Onayı"
+                        : "Confirm In-Loop Build Check"
+                    }
                     className="space-y-1.5 rounded-md border border-lane-err/50 bg-lane-err/10 p-2 text-[10.5px] text-ink-primary"
                   >
                     <p>

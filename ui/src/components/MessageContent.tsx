@@ -1,11 +1,10 @@
 import { useState } from "react";
 import { UI_TEXT, type Lang } from "../lib/i18n";
-import type { VibecoderArtifact } from "../lib/types";
 
 interface MessageContentProps {
   lang: Lang;
   content: string;
-  onPreviewArtifact: (artifact: VibecoderArtifact) => void;
+  onPreviewCode: (code: string, language: string, suggestedPath?: string) => void;
   onApplyCode: (code: string, language: string, suggestedPath?: string) => void;
 }
 
@@ -81,7 +80,7 @@ function renderInlineFormatting(line: string) {
 export function MessageContent({
   lang,
   content,
-  onPreviewArtifact,
+  onPreviewCode,
   onApplyCode,
 }: MessageContentProps) {
   const t = UI_TEXT[lang];
@@ -152,7 +151,7 @@ export function MessageContent({
         const isPreviewable =
           !isMcpToolBlock &&
           (seg.lang === "html" ||
-            seg.code.includes("<!DOCTYPE html") ||
+            /<!doctype\s+html/i.test(seg.code) ||
             (seg.code.includes("<html") && seg.code.includes("</html>")));
 
         return (
@@ -178,14 +177,7 @@ export function MessageContent({
                   <button
                     type="button"
                     onClick={() =>
-                      onPreviewArtifact({
-                        id: `inline-${idx}`,
-                        title: seg.filePath ?? "live-preview.html",
-                        language: seg.lang,
-                        filePath: seg.filePath ?? "vibecode-preview.html",
-                        content: seg.code,
-                        previewHtml: seg.code,
-                      })
+                      onPreviewCode(seg.code, seg.lang, seg.filePath)
                     }
                     className="rounded-md bg-lane-build/15 px-2.5 py-1 text-[11px] font-semibold text-lane-build hover:bg-lane-build/25"
                   >

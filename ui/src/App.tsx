@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BrainDrawer } from "./components/BrainDrawer";
+import { BrainDrawer, type VibeSubTab } from "./components/BrainDrawer";
 import {
   CommandPalette,
   type PaletteCommand,
@@ -133,6 +133,7 @@ export function App() {
   const [drawerTab, setDrawerTab] = useState<"brain" | "vibecoder" | "apps">(
     "brain"
   );
+  const [vibeSubTab, setVibeSubTab] = useState<VibeSubTab>("preview");
   const [inspectedMsgId, setInspectedMsgId] = useState<string | null>(null);
   const [selectedArtifact, setSelectedArtifact] =
     useState<VibecoderArtifact | null>(null);
@@ -154,15 +155,65 @@ export function App() {
     useState<PendingMcpApproval | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState<string>("");
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    text: string;
+    kind: "ok" | "error";
+  } | null>(null);
   const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
   const [verifying, setVerifying] = useState<boolean>(false);
   const [diffRefreshKey, setDiffRefreshKey] = useState<number>(0);
   const sessionsLoadedRef = useRef<boolean>(false);
   const lastAuthWorkspaceRef = useRef<string>("");
   const switchSeqRef = useRef<number>(0);
+  const toastTimerRef = useRef<number | null>(null);
+  const langRef = useRef<Lang>(lang);
+  langRef.current = lang;
+  const attachPopoverRef = useRef<HTMLDivElement>(null);
+  const attachButtonRef = useRef<HTMLButtonElement>(null);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const showToast = useCallback(
+    (text: string, kind: "ok" | "error" = "ok", durationMs = 3600) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast({ text, kind });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        toastTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  useEffect(() => {
+    if (!attachPickerOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        attachPopoverRef.current?.contains(target) ||
+        attachButtonRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setAttachPickerOpen(false);
+    };
+    window.addEventListener("mousedown", onDocMouseDown);
+    return () => window.removeEventListener("mousedown", onDocMouseDown);
+  }, [attachPickerOpen]);
 
   const activeSession = useMemo(() => {
     return (
@@ -205,7 +256,7 @@ export function App() {
   );
 
   const refreshSystem = useCallback(
-    async (ws?: string) => {
+    async (ws?: string, forceRefresh = false) => {
       const seq = ++switchSeqRef.current;
       setScanning(true);
       try {
@@ -215,12 +266,16 @@ export function App() {
           if (seq !== switchSeqRef.current) return;
           const isSwitch = resolvedWs !== lastAuthWorkspaceRef.current;
           if (isSwitch) {
-            // Security & state hygiene: clear opt-ins, attachments, artifacts & verify logs IMMEDIATELY on switch!
+            // Security & state hygiene: clear opt-ins, attachments, artifacts, mode & verify logs IMMEDIATELY on switch!
+            setExecutionMode("approved");
             setAutoBuildCheckConfirmed(false);
             setAttachedFiles([]);
             setAttachSearch("");
+            setAttachKind("all");
+            setAttachPickerOpen(false);
             setSelectedArtifact(null);
             setVerifyOutput(null);
+            setCheckpoints([]);
             setWorkspaceFiles([]);
             setProjectEnv(null);
             setGitStatus(null);
@@ -233,7 +288,7 @@ export function App() {
         }
 
         const [snap, recents, cps, srvs, sts] = await Promise.all([
-          discoverSystem(resolvedWs ?? undefined, Boolean(ws)),
+          discoverSystem(resolvedWs ?? undefined, forceRefresh || Boolean(ws)),
           listRecentWorkspaces().catch(() => []),
           listCheckpoints().catch(() => []),
           listMcpServers().catch(() => []),
@@ -251,15 +306,14 @@ export function App() {
         }
       } catch (err) {
         if (seq !== switchSeqRef.current) return;
-        setToast(String(err));
-        setTimeout(() => setToast(null), 3500);
+        showToast(String(err), "error", 4500);
       } finally {
         if (seq === switchSeqRef.current) {
           setScanning(false);
         }
       }
     },
-    [refreshWorkspaceContext]
+    [refreshWorkspaceContext, showToast]
   );
 
   useEffect(() => {
@@ -291,11 +345,14 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [sessions]);
 
-  // Subscribe to real-time Rust engine events
+  // Subscribe to real-time Rust engine events (StrictMode-safe cleanup, side effects outside state updaters)
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | null = null;
 
     subscribeEngineEvents((ev: EngineEvent) => {
+      if (disposed) return;
+
       if (ev.type === "mcp_tool_proposed") {
         setPendingMcpApproval({
           runId: ev.run_id,
@@ -310,20 +367,37 @@ export function App() {
           cur && cur.callId === ev.call_id ? null : cur
         );
       } else if (ev.type === "batch_applied") {
+        const seq = switchSeqRef.current;
         setDiffRefreshKey((k) => k + 1);
         listCheckpoints()
-          .then((cps) => setCheckpoints(cps))
+          .then((cps) => {
+            if (seq === switchSeqRef.current) setCheckpoints(cps);
+          })
           .catch(() => {});
         if (lastAuthWorkspaceRef.current) {
           getGitStatus(lastAuthWorkspaceRef.current)
-            .then((g) => setGitStatus(g))
+            .then((g) => {
+              if (seq === switchSeqRef.current) setGitStatus(g);
+            })
             .catch(() => {});
         }
-        setToast(
-          `Batch ${ev.batch_id}: ${ev.files.length} file(s) saved with SHA-256 backup`
+        const isTr = langRef.current === "tr";
+        showToast(
+          isTr
+            ? `Grup ${ev.batch_id}: ${ev.files.length} dosya SHA-256 yedeğiyle kaydedildi`
+            : `Batch ${ev.batch_id}: ${ev.files.length} file(s) saved with SHA-256 backup`,
+          "ok",
+          4000
         );
-        setTimeout(() => setToast(null), 4000);
+      } else if (ev.type === "artifact_ready") {
+        if (ev.artifact.previewHtml) {
+          setSelectedArtifact(ev.artifact);
+          setDrawerTab("vibecoder");
+          setVibeSubTab("preview");
+          setDrawerOpen(true);
+        }
       } else if (ev.type === "run_finished" || ev.type === "run_error") {
+        setActiveRunId((cur) => (cur === ev.run_id ? null : cur));
         setPendingMcpApproval((cur) =>
           cur && cur.runId === ev.run_id ? null : cur
         );
@@ -417,16 +491,10 @@ export function App() {
 
               if (ev.type === "artifact_ready") {
                 const nextArts = [...(msg.artifacts ?? []), ev.artifact];
-                if (ev.artifact.previewHtml) {
-                  setSelectedArtifact(ev.artifact);
-                  setDrawerTab("vibecoder");
-                  setDrawerOpen(true);
-                }
                 return { ...msg, artifacts: nextArts };
               }
 
               if (ev.type === "run_finished") {
-                setActiveRunId((cur) => (cur === ev.run_id ? null : cur));
                 return {
                   ...msg,
                   streaming: false,
@@ -437,7 +505,6 @@ export function App() {
               }
 
               if (ev.type === "run_error") {
-                setActiveRunId((cur) => (cur === ev.run_id ? null : cur));
                 return {
                   ...msg,
                   streaming: false,
@@ -451,13 +518,18 @@ export function App() {
         })
       );
     }).then((fn) => {
-      cleanup = fn;
+      if (disposed) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
     });
 
     return () => {
+      disposed = true;
       if (cleanup) cleanup();
     };
-  }, []);
+  }, [showToast]);
 
   // Auto-scroll chat while streaming
   useEffect(() => {
@@ -492,11 +564,21 @@ export function App() {
         setWorkspaceModalOpen(false);
         setProfModalOpen(false);
         setAttachPickerOpen(false);
+        setRenamingSessionId(null);
         return;
       }
-      if (paletteOpen || workspaceModalOpen || profModalOpen) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (paletteOpen || workspaceModalOpen || profModalOpen || attachPickerOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        targetEl?.isContentEditable
+      ) {
+        return;
+      }
       if (e.key.toLowerCase() === "g") {
         e.preventDefault();
         setProfModalOpen(true);
@@ -504,7 +586,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, workspaceModalOpen, profModalOpen]);
+  }, [paletteOpen, workspaceModalOpen, profModalOpen, attachPickerOpen]);
 
   const handleSend = useCallback(
     async (
@@ -565,11 +647,15 @@ export function App() {
         )
       );
 
-      setInput("");
+      if (customPrompt === undefined) {
+        setInput("");
+      }
+      setAttachPickerOpen(false);
       setActiveRunId(runId);
       setInspectedMsgId(assistantMsg.id);
       if (useStrategy === "vibecoder") {
         setDrawerTab("vibecoder");
+        setVibeSubTab("preview");
         setDrawerOpen(true);
       }
 
@@ -602,7 +688,14 @@ export function App() {
                   ...s,
                   messages: s.messages.map((m) =>
                     m.runId === runId
-                      ? { ...m, streaming: false, content: `Error: ${String(err)}` }
+                      ? {
+                          ...m,
+                          streaming: false,
+                          content:
+                            lang === "tr"
+                              ? `Hata: ${String(err)}`
+                              : `Error: ${String(err)}`,
+                        }
                       : m
                   ),
                 }
@@ -640,6 +733,11 @@ export function App() {
   };
 
   const handleDeleteSession = (sessionId: string) => {
+    const doomed = sessions.find((s) => s.id === sessionId);
+    if (activeRunId && doomed?.messages.some((m) => m.runId === activeRunId)) {
+      void cancelRun(activeRunId).catch(() => {});
+      setActiveRunId(null);
+    }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== sessionId);
       if (remaining.length === 0) {
@@ -665,58 +763,76 @@ export function App() {
   };
 
   const handlePickFolder = useCallback(async () => {
-    const desktop = await getDesktopDir().catch(() => null);
-    const picked = await pickWorkspaceFolder(desktop);
-    if (picked) {
-      await refreshSystem(picked);
+    try {
+      const desktop = await getDesktopDir().catch(() => null);
+      const picked = await pickWorkspaceFolder(desktop);
+      if (picked) {
+        await refreshSystem(picked);
+      }
+    } catch (err) {
+      showToast(String(err), "error", 4500);
     }
-  }, [refreshSystem]);
+  }, [refreshSystem, showToast]);
 
   const handleInspectWorkspace = useCallback(() => {
+    if (activeRunId) return;
     if (!workspacePath) {
       void handlePickFolder();
       return;
     }
-    const nextAttached = attachedFiles.includes("@workspace")
+    const alreadyWhole = attachedFiles.includes("@workspace");
+    const nextAttached = alreadyWhole
       ? attachedFiles
       : ["@workspace", ...attachedFiles].slice(0, 6);
-    setAttachedFiles(nextAttached);
+    if (!alreadyWhole && attachedFiles.length < 6) {
+      setAttachedFiles(nextAttached);
+    }
     setAttachPickerOpen(false);
     const prompt =
       lang === "tr"
         ? `Seçili "${workspaceBasename(workspacePath)}" klasörünü genel olarak incele: klasör mimarisi, ana dosyalar/modüller, olası risk veya eksikler ve en mantıklı sonraki adımları net şekilde özetle.`
         : `Inspect the selected "${workspaceBasename(workspacePath)}" workspace: summarize the folder architecture, key modules/files, potential risks or gaps, and recommended next steps.`;
     void handleSend(prompt, "deep_swarm", undefined, nextAttached);
-  }, [attachedFiles, handlePickFolder, handleSend, lang, workspacePath]);
+  }, [activeRunId, attachedFiles, handlePickFolder, handleSend, lang, workspacePath]);
 
   const handleApplyBatch = async (items: BatchApplyItem[], label: string) => {
     if (!workspacePath) {
       await handlePickFolder();
       return;
     }
+    const seq = switchSeqRef.current;
     try {
       const [batchId, recs] = await applyBatchFiles(workspacePath, items, label);
+      if (seq !== switchSeqRef.current) return;
       setDiffRefreshKey((k) => k + 1);
       const [freshCps, files, git] = await Promise.all([
         listCheckpoints().catch(() => recs),
         listWorkspaceFiles(workspacePath).catch(() => []),
         getGitStatus(workspacePath).catch(() => null),
       ]);
+      if (seq !== switchSeqRef.current) return;
       setCheckpoints(freshCps);
       setWorkspaceFiles(files);
       if (git) setGitStatus(git);
-      setToast(`${batchId}: ${recs.length} file(s) saved with SHA-256 backup`);
-      setTimeout(() => setToast(null), 3500);
+      showToast(
+        lang === "tr"
+          ? `${batchId}: ${recs.length} dosya SHA-256 yedeğiyle kaydedildi`
+          : `${batchId}: ${recs.length} file(s) saved with SHA-256 backup`,
+        "ok",
+        3500
+      );
     } catch (err) {
-      setToast(String(err));
-      setTimeout(() => setToast(null), 4000);
+      if (seq !== switchSeqRef.current) return;
+      showToast(String(err), "error", 4500);
     }
   };
 
   const handleUndoBatch = useCallback(
     async (batchId: string) => {
+      const seq = switchSeqRef.current;
       try {
         const restored = await undoBatch(batchId);
+        if (seq !== switchSeqRef.current) return;
         setDiffRefreshKey((k) => k + 1);
         const [freshCps, files, git] = await Promise.all([
           listCheckpoints().catch(() => []),
@@ -727,6 +843,7 @@ export function App() {
             ? getGitStatus(workspacePath).catch(() => null)
             : Promise.resolve(null),
         ]);
+        if (seq !== switchSeqRef.current) return;
         setCheckpoints(freshCps);
         if (workspacePath) setWorkspaceFiles(files);
         if (git) setGitStatus(git);
@@ -740,13 +857,19 @@ export function App() {
             ),
           }))
         );
-        setToast(`Rolled back batch ${batchId} (${restored.length} file(s))`);
-        setTimeout(() => setToast(null), 3500);
+        showToast(
+          lang === "tr"
+            ? `${batchId} grubu geri alındı (${restored.length} dosya)`
+            : `Rolled back batch ${batchId} (${restored.length} file(s))`,
+          "ok",
+          3500
+        );
       } catch (err) {
-        setToast(String(err));
+        if (seq !== switchSeqRef.current) return;
+        showToast(String(err), "error", 4500);
       }
     },
-    [workspacePath]
+    [lang, showToast, workspacePath]
   );
 
   const handleOpenDesktopApp = useCallback(
@@ -756,14 +879,12 @@ export function App() {
     ) => {
       try {
         const msg = await openInDesktopApp(workspacePath, appId, relPath);
-        setToast(msg);
-        setTimeout(() => setToast(null), 2500);
+        showToast(msg, "ok", 2500);
       } catch (err) {
-        setToast(String(err));
-        setTimeout(() => setToast(null), 3500);
+        showToast(String(err), "error", 4000);
       }
     },
-    [workspacePath]
+    [showToast, workspacePath]
   );
 
   const handleResolveMcpApproval = async (approved: boolean) => {
@@ -773,7 +894,7 @@ export function App() {
     try {
       await resolveMcpApproval(runId, callId, approved);
     } catch (err) {
-      setToast(String(err));
+      showToast(String(err), "error", 4500);
     }
   };
 
@@ -796,44 +917,53 @@ export function App() {
       await handlePickFolder();
       return;
     }
+    const seq = switchSeqRef.current;
     try {
       const cp = await applyVibecodeFile(workspacePath, relPath, content, label);
+      if (seq !== switchSeqRef.current) return;
       setDiffRefreshKey((k) => k + 1);
       const [freshCps, files, git] = await Promise.all([
         listCheckpoints().catch(() => [cp]),
         listWorkspaceFiles(workspacePath).catch(() => []),
         getGitStatus(workspacePath).catch(() => null),
       ]);
+      if (seq !== switchSeqRef.current) return;
       setCheckpoints(freshCps);
       setWorkspaceFiles(files);
       if (git) setGitStatus(git);
-      setToast(`${t.appliedToast}: ${relPath} (${cp.id})`);
-      setTimeout(() => setToast(null), 3200);
+      showToast(`${t.appliedToast}: ${relPath} (${cp.id})`, "ok", 3200);
     } catch (err) {
-      setToast(String(err));
-      setTimeout(() => setToast(null), 3200);
+      if (seq !== switchSeqRef.current) return;
+      showToast(String(err), "error", 4500);
     }
   };
 
   const handleVerifyProject = async (confirmed: boolean) => {
     if (!workspacePath || !confirmed) return;
+    const seq = switchSeqRef.current;
     setVerifying(true);
     setVerifyOutput(null);
     try {
       const res = await verifyWorkspace(workspacePath, confirmed);
+      if (seq !== switchSeqRef.current) return;
       setVerifyOutput(
         `[${res.passed ? "PASS" : "FAIL"} · exit ${res.exitCode} · ${(res.elapsedMs / 1000).toFixed(1)}s] ${res.commandDisplay}\n${res.output}`
       );
     } catch (err) {
+      if (seq !== switchSeqRef.current) return;
       setVerifyOutput(`ERROR: ${String(err)}`);
     } finally {
-      setVerifying(false);
+      if (seq === switchSeqRef.current) {
+        setVerifying(false);
+      }
     }
   };
 
   const handleUndo = async (cpId: string) => {
+    const seq = switchSeqRef.current;
     try {
       const restored = await undoCheckpoint(cpId);
+      if (seq !== switchSeqRef.current) return;
       setDiffRefreshKey((k) => k + 1);
       setCheckpoints((prev) => prev.filter((c) => c.id !== cpId));
       if (workspacePath) {
@@ -841,13 +971,18 @@ export function App() {
           listWorkspaceFiles(workspacePath).catch(() => []),
           getGitStatus(workspacePath).catch(() => null),
         ]);
+        if (seq !== switchSeqRef.current) return;
         setWorkspaceFiles(files);
         if (git) setGitStatus(git);
       }
-      setToast(`Restored: ${restored}`);
-      setTimeout(() => setToast(null), 3000);
+      showToast(
+        lang === "tr" ? `Geri yüklendi: ${restored}` : `Restored: ${restored}`,
+        "ok",
+        3000
+      );
     } catch (err) {
-      setToast(String(err));
+      if (seq !== switchSeqRef.current) return;
+      showToast(String(err), "error", 4500);
     }
   };
 
@@ -878,6 +1013,21 @@ export function App() {
     );
   }, [system]);
 
+  const scopedCheckpointsCount = useMemo(
+    () =>
+      workspacePath
+        ? checkpoints.filter(
+            (c) => !c.workspacePath || c.workspacePath === workspacePath
+          ).length
+        : 0,
+    [checkpoints, workspacePath]
+  );
+
+  const connectedMcpCount = useMemo(
+    () => mcpStatuses.filter((s) => s.status === "CONNECTED").length,
+    [mcpStatuses]
+  );
+
   const latestBatchId = useMemo(
     () =>
       workspacePath
@@ -897,7 +1047,7 @@ export function App() {
     [workspaceFiles]
   );
 
-  const filteredAttachableItems = useMemo(() => {
+  const matchingAttachableItems = useMemo(() => {
     const q = attachSearch.trim().toLowerCase();
     const scoped =
       attachKind === "folders"
@@ -905,11 +1055,14 @@ export function App() {
         : attachKind === "files"
           ? workspaceFiles.filter((f) => !f.isDir)
           : workspaceFiles;
-    if (!q) return scoped.slice(0, 60);
-    return scoped
-      .filter((f) => f.relPath.toLowerCase().includes(q))
-      .slice(0, 60);
+    if (!q) return scoped;
+    return scoped.filter((f) => f.relPath.toLowerCase().includes(q));
   }, [workspaceFiles, attachSearch, attachKind]);
+
+  const filteredAttachableItems = useMemo(
+    () => matchingAttachableItems.slice(0, 60),
+    [matchingAttachableItems]
+  );
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const isTr = lang === "tr";
@@ -944,16 +1097,18 @@ export function App() {
     ];
 
     if (workspacePath) {
-      list.push({
-        id: "ws-inspect",
-        group: isTr ? "Klasör" : "Workspace",
-        label: isTr
-          ? `Aktif Klasörü Genel İncele (@workspace)`
-          : `Inspect Active Workspace (@workspace)`,
-        subtitle: workspaceBasename(workspacePath),
-        keywords: "inspect workspace folder audit tree overview incele klasor",
-        run: () => handleInspectWorkspace(),
-      });
+      if (!activeRunId) {
+        list.push({
+          id: "ws-inspect",
+          group: isTr ? "Klasör" : "Workspace",
+          label: isTr
+            ? `Aktif Klasörü Genel İncele (@workspace)`
+            : `Inspect Active Workspace (@workspace)`,
+          subtitle: workspaceBasename(workspacePath),
+          keywords: "inspect workspace folder audit tree overview incele klasor",
+          run: () => handleInspectWorkspace(),
+        });
+      }
       const appEntries: Array<{
         id: "vscode" | "cursor" | "unity" | "finder";
         label: string;
@@ -1023,8 +1178,12 @@ export function App() {
         shortcut: "⌘E",
         keywords: "pipeline brain drawer",
         run: () => {
-          setDrawerTab("brain");
-          setDrawerOpen((v) => !v);
+          if (drawerOpen && drawerTab === "brain") {
+            setDrawerOpen(false);
+          } else {
+            setDrawerTab("brain");
+            setDrawerOpen(true);
+          }
         },
       },
       {
@@ -1088,7 +1247,7 @@ export function App() {
         group: isTr ? "Sistem" : "System",
         label: isTr ? "Yerel Modelleri ve Git Durumunu Yenile" : "Rescan Local Models & Git Status",
         keywords: "rescan ollama git refresh",
-        run: () => void refreshSystem(workspacePath || undefined),
+        run: () => void refreshSystem(workspacePath || undefined, true),
       },
       {
         id: "action-lang",
@@ -1102,6 +1261,9 @@ export function App() {
     return list;
   }, [
     activeProfession,
+    activeRunId,
+    drawerOpen,
+    drawerTab,
     executionMode,
     handleInspectWorkspace,
     handleOpenDesktopApp,
@@ -1129,7 +1291,7 @@ export function App() {
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-subtle bg-canvas text-[13px] text-ink-secondary hover:border-strong hover:text-ink-primary"
-            aria-label="Toggle sidebar"
+            aria-label={lang === "tr" ? "Kenar çubuğunu aç/kapat" : "Toggle sidebar"}
           >
             ☰
           </button>
@@ -1249,12 +1411,12 @@ export function App() {
             }`}
           >
             <span>{t.vibecoderBtn}</span>
-            {checkpoints.length > 0 && (
+            {scopedCheckpointsCount > 0 && (
               <span
                 title={t.vibeTabs.checkpoints}
                 className="rounded border border-lane-build/40 bg-lane-build/15 px-1 font-mono text-[10px] text-lane-build"
               >
-                {checkpoints.length}
+                {scopedCheckpointsCount}
               </span>
             )}
           </button>
@@ -1275,10 +1437,10 @@ export function App() {
                 : "border-subtle bg-canvas text-ink-secondary hover:border-strong hover:text-ink-primary"
             }`}
           >
-            <span>Apps & MCP</span>
-            {mcpStatuses.length > 0 && (
+            <span>{lang === "tr" ? "Uygulamalar & MCP" : "Apps & MCP"}</span>
+            {connectedMcpCount > 0 && (
               <span className="rounded border border-lane-build/40 bg-lane-build/15 px-1 font-mono text-[10px] text-lane-build">
-                {mcpStatuses.length}
+                {connectedMcpCount}
               </span>
             )}
           </button>
@@ -1423,6 +1585,13 @@ export function App() {
                           autoFocus
                           value={renameDraft}
                           onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setRenamingSessionId(null);
+                            }
+                          }}
                           onBlur={() => handleCommitRename(s.id)}
                           className="w-full rounded border border-lane-plan bg-input px-1.5 py-0.5 text-[12px] text-ink-primary focus:outline-none"
                         />
@@ -1444,7 +1613,7 @@ export function App() {
                             </span>
                           </div>
                         </button>
-                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                           <button
                             type="button"
                             onClick={() => {
@@ -1453,6 +1622,7 @@ export function App() {
                             }}
                             className="rounded px-1 text-[11px] text-ink-muted hover:text-ink-primary"
                             title={lang === "tr" ? "Yeniden adlandır" : "Rename"}
+                            aria-label={lang === "tr" ? "Oturumu yeniden adlandır" : "Rename conversation"}
                           >
                             ✎
                           </button>
@@ -1461,6 +1631,7 @@ export function App() {
                             onClick={() => handleDeleteSession(s.id)}
                             className="rounded px-1 text-[11px] text-ink-muted hover:text-lane-err"
                             title={lang === "tr" ? "Sil" : "Delete"}
+                            aria-label={lang === "tr" ? "Oturumu sil" : "Delete conversation"}
                           >
                             ×
                           </button>
@@ -1478,7 +1649,7 @@ export function App() {
                 <span>{t.localEngine}</span>
                 <button
                   type="button"
-                  onClick={() => refreshSystem(workspacePath)}
+                  onClick={() => void refreshSystem(workspacePath || undefined, true)}
                   className="text-lane-think hover:underline"
                 >
                   {scanning ? "..." : t.rescan}
@@ -1486,7 +1657,8 @@ export function App() {
               </div>
               {system && (
                 <div className="mt-1 font-mono text-[10.5px] text-ink-muted">
-                  {system.arch} · {system.cpuCores} cores · {system.memoryGb} GB RAM
+                  {system.arch} · {system.cpuCores}{" "}
+                  {lang === "tr" ? "çekirdek" : "cores"} · {system.memoryGb} GB RAM
                 </div>
               )}
               <div className="mt-2 space-y-1.5">
@@ -1529,7 +1701,9 @@ export function App() {
                     <span>
                       {system?.ollamaModels.length
                         ? `Apple Silicon · ${system.ollamaModels.join(" + ")}`
-                        : "Native Rust Core Ready"}
+                        : lang === "tr"
+                          ? "Yerel Rust Çekirdeği Hazır"
+                          : "Native Rust Core Ready"}
                     </span>
                   </div>
 
@@ -1737,10 +1911,18 @@ export function App() {
                             <MessageContent
                               lang={lang}
                               content={msg.content}
-                              onPreviewArtifact={(art) => {
+                              onPreviewCode={(code, codeLang, suggestedPath) => {
+                                const art = resolveArtifactForCodeApply(
+                                  msg.artifacts ?? [],
+                                  code,
+                                  codeLang,
+                                  suggestedPath,
+                                  () => uid("art")
+                                );
                                 setInspectedMsgId(msg.id);
                                 setSelectedArtifact(art);
                                 setDrawerTab("vibecoder");
+                                setVibeSubTab("preview");
                                 setDrawerOpen(true);
                               }}
                               onApplyCode={(code, codeLang, suggestedPath) => {
@@ -1754,6 +1936,7 @@ export function App() {
                                 setInspectedMsgId(msg.id);
                                 setSelectedArtifact(art);
                                 setDrawerTab("vibecoder");
+                                setVibeSubTab("code");
                                 setDrawerOpen(true);
                               }}
                             />
@@ -1816,6 +1999,9 @@ export function App() {
                                   prev.filter((f) => f !== rel)
                                 )
                               }
+                              aria-label={
+                                lang === "tr" ? `${rel} ekini kaldır` : `Remove ${rel}`
+                              }
                               className="text-ink-muted hover:text-lane-err"
                             >
                               ×
@@ -1826,7 +2012,10 @@ export function App() {
                     </div>
                   )}
                   {attachPickerOpen && (
-                    <div className="space-y-1.5 rounded-lg border border-subtle bg-canvas p-2 font-mono text-[11px]">
+                    <div
+                      ref={attachPopoverRef}
+                      className="space-y-1.5 rounded-lg border border-subtle bg-canvas p-2 font-mono text-[11px]"
+                    >
                       {/* Whole-Folder Hero Toggle + 1-Click Inspect */}
                       {workspacePath && (
                         <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-subtle pb-1.5">
@@ -1843,7 +2032,7 @@ export function App() {
                                   : ["@workspace", ...prev]
                               )
                             }
-                            className={`flex min-w-0 flex-1 items-center justify-between rounded-md border px-2 py-1.5 text-left transition-colors ${
+                            className={`flex min-w-0 flex-1 items-center justify-between rounded-md border px-2 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                               attachedFiles.includes("@workspace")
                                 ? "border-lane-build/70 bg-lane-build/15 text-lane-build"
                                 : "border-subtle bg-surface text-ink-primary hover:border-lane-build/60"
@@ -1876,13 +2065,29 @@ export function App() {
                         </div>
                       )}
 
-                      {/* Search + Kind Filter Tabs (All / Folders / Files) */}
+                      {/* Search + Kind Filter Tabs (All / Folders / Files) + Cap Badge */}
                       <div className="flex flex-wrap items-center gap-1.5 border-b border-subtle pb-1.5">
                         <input
                           autoFocus
                           type="text"
                           value={attachSearch}
                           onChange={(e) => setAttachSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              const first = filteredAttachableItems[0];
+                              if (!first) return;
+                              const token = first.isDir ? `${first.relPath}/` : first.relPath;
+                              setAttachedFiles((prev) => {
+                                if (prev.includes(token)) {
+                                  return prev.filter((x) => x !== token);
+                                }
+                                if (prev.length >= 6) return prev;
+                                return [...prev, token];
+                              });
+                            }
+                          }}
                           placeholder={
                             lang === "tr"
                               ? "Klasör veya dosya ara (derinlik 6)..."
@@ -1890,6 +2095,20 @@ export function App() {
                           }
                           className="min-w-[140px] flex-1 bg-transparent px-1 text-[11px] text-ink-primary placeholder:text-ink-muted focus:outline-none"
                         />
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                            attachedFiles.length >= 6
+                              ? "border-lane-plan/60 bg-lane-plan/15 text-lane-plan"
+                              : "border-subtle bg-surface text-ink-muted"
+                          }`}
+                          title={
+                            lang === "tr"
+                              ? "Maksimum 6 ek"
+                              : "Maximum 6 attachments"
+                          }
+                        >
+                          {attachedFiles.length}/6
+                        </span>
                         <div className="flex items-center gap-0.5 rounded-md border border-subtle bg-surface p-0.5 text-[10px]">
                           {(
                             [
@@ -1941,45 +2160,54 @@ export function App() {
                                 : "Select a workspace folder first (⌘O)."}
                           </div>
                         ) : (
-                          filteredAttachableItems.map((f) => {
-                            const token = f.isDir ? `${f.relPath}/` : f.relPath;
-                            const picked = attachedFiles.includes(token);
-                            return (
-                              <button
-                                key={token}
-                                type="button"
-                                disabled={!picked && attachedFiles.length >= 6}
-                                onClick={() =>
-                                  setAttachedFiles((prev) =>
+                          <>
+                            {filteredAttachableItems.map((f) => {
+                              const token = f.isDir ? `${f.relPath}/` : f.relPath;
+                              const picked = attachedFiles.includes(token);
+                              return (
+                                <button
+                                  key={token}
+                                  type="button"
+                                  disabled={!picked && attachedFiles.length >= 6}
+                                  onClick={() =>
+                                    setAttachedFiles((prev) =>
+                                      picked
+                                        ? prev.filter((x) => x !== token)
+                                        : [...prev, token]
+                                    )
+                                  }
+                                  className={`flex w-full items-center justify-between rounded px-2 py-1 text-left disabled:cursor-not-allowed disabled:opacity-40 ${
                                     picked
-                                      ? prev.filter((x) => x !== token)
-                                      : [...prev, token]
-                                  )
-                                }
-                                className={`flex w-full items-center justify-between rounded px-2 py-1 text-left ${
-                                  picked
-                                    ? f.isDir
-                                      ? "bg-lane-plan/15 text-lane-plan"
-                                      : "bg-lane-think/15 text-lane-think"
-                                    : "text-ink-secondary hover:bg-elevated"
-                                }`}
-                              >
-                                <span className="truncate">
-                                  {f.isDir ? "📁 " : ""}
-                                  {token}
-                                </span>
-                                <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
-                                  {picked
-                                    ? "✓"
-                                    : f.isDir
-                                      ? lang === "tr"
-                                        ? "+ klasör"
-                                        : "+ folder"
-                                      : "+"}
-                                </span>
-                              </button>
-                            );
-                          })
+                                      ? f.isDir
+                                        ? "bg-lane-plan/15 text-lane-plan"
+                                        : "bg-lane-think/15 text-lane-think"
+                                      : "text-ink-secondary hover:bg-elevated"
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {f.isDir ? "📁 " : ""}
+                                    {token}
+                                  </span>
+                                  <span className="ml-2 shrink-0 text-[10px] text-ink-muted">
+                                    {picked
+                                      ? "✓"
+                                      : f.isDir
+                                        ? lang === "tr"
+                                          ? "+ klasör"
+                                          : "+ folder"
+                                        : "+"}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                            {matchingAttachableItems.length > 60 && (
+                              <div className="px-2 pt-1.5 text-[10px] text-ink-muted">
+                                {lang === "tr"
+                                  ? `İlk 60 / ${matchingAttachableItems.length} öğe gösteriliyor — daraltmak için yazın.`
+                                  : `Showing 60 of ${matchingAttachableItems.length} items — type to narrow.`}
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -2046,7 +2274,9 @@ export function App() {
                   />
 
                   <button
+                    ref={attachButtonRef}
                     type="button"
+                    aria-expanded={attachPickerOpen}
                     onClick={() => setAttachPickerOpen((v) => !v)}
                     className={`h-7 rounded-lg border px-2 font-mono text-[11px] transition-colors ${
                       attachPickerOpen || attachedFiles.length > 0
@@ -2087,7 +2317,7 @@ export function App() {
                           : `Auto-loaded project rules from ${projectRulesFile}`
                       }
                     >
-                      Rules: {projectRulesFile}
+                      {lang === "tr" ? "Kurallar:" : "Rules:"} {projectRulesFile}
                     </span>
                   )}
                 </div>
@@ -2123,6 +2353,8 @@ export function App() {
           open={drawerOpen}
           activeTab={drawerTab}
           onTabChange={setDrawerTab}
+          vibeSubTab={vibeSubTab}
+          onVibeSubTabChange={setVibeSubTab}
           onClose={() => setDrawerOpen(false)}
           steps={inspectedMessage?.brainSteps ?? []}
           logs={inspectedMessage?.brainLogs ?? []}
@@ -2133,7 +2365,7 @@ export function App() {
           onApplyWorkspacePath={(p) => refreshSystem(p)}
           onPickWorkspaceFolder={handlePickFolder}
           workspaceFiles={workspaceFiles}
-          onRefreshFiles={() => refreshSystem(workspacePath || undefined)}
+          onRefreshFiles={() => void refreshSystem(workspacePath || undefined, true)}
           batchArtifacts={inspectedMessage?.artifacts ?? []}
           diffRefreshKey={diffRefreshKey}
           checkpoints={checkpoints}
@@ -2179,11 +2411,45 @@ export function App() {
           onDisconnectMcpServer={async (id) => {
             await disconnectMcpServer(id);
             setMcpStatuses((prev) => prev.filter((s) => s.id !== id));
+            setEnabledMcpServers((prev) => prev.filter((x) => x !== id));
           }}
           onCallMcpTool={callMcpTool}
-          toast={toast}
         />
       </div>
+
+      {/* Global Dismissible Typed Toast (always visible regardless of drawer state) */}
+      {toast && (
+        <div
+          role={toast.kind === "error" ? "alert" : "status"}
+          aria-live={toast.kind === "error" ? "assertive" : "polite"}
+          className={`fixed right-4 bottom-4 z-50 flex max-w-md items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px] font-medium shadow-2xl backdrop-blur-xs ${
+            toast.kind === "error"
+              ? "border-lane-err/70 bg-surface/95 text-lane-err"
+              : "border-lane-build/60 bg-surface/95 text-lane-build"
+          }`}
+        >
+          <span className="shrink-0 font-mono">
+            {toast.kind === "error" ? "⚠" : "✓"}
+          </span>
+          <span className="min-w-0 flex-1 break-words leading-snug">
+            {toast.text}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (toastTimerRef.current !== null) {
+                window.clearTimeout(toastTimerRef.current);
+                toastTimerRef.current = null;
+              }
+              setToast(null);
+            }}
+            aria-label={lang === "tr" ? "Bildirimi kapat" : "Dismiss notification"}
+            className="shrink-0 rounded px-1 text-ink-muted hover:text-ink-primary"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* 100 Professions Modal */}
       <ProfessionModal

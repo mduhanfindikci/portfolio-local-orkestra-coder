@@ -81,6 +81,14 @@ export function CommandPalette({
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={open}
+            aria-controls="command-palette-listbox"
+            aria-activedescendant={
+              filtered[clampedIndex]
+                ? `palette-opt-${filtered[clampedIndex].id}`
+                : undefined
+            }
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -121,6 +129,7 @@ export function CommandPalette({
         </div>
 
         <div
+          id="command-palette-listbox"
           role="listbox"
           aria-label={isTr ? "Komut listesi" : "Commands list"}
           className="max-h-[58vh] overflow-y-auto p-1.5"
@@ -135,6 +144,7 @@ export function CommandPalette({
               return (
                 <button
                   key={cmd.id}
+                  id={`palette-opt-${cmd.id}`}
                   ref={(el) => {
                     itemRefs.current[idx] = el;
                   }}

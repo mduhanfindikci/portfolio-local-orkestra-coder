@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 import { previewFileDiff } from "../lib/bridge";
 import { UI_TEXT, type Lang } from "../lib/i18n";
-import { buildBatchApplyItems, resolvePreviewHtml } from "../lib/v4Helpers";
+import {
+  buildBatchApplyItems,
+  injectPreviewSandboxCsp,
+  resolvePreviewHtml,
+} from "../lib/v4Helpers";
 import {
   LANE_COLORS,
   type BatchApplyItem,
@@ -19,11 +23,17 @@ import {
 } from "../lib/types";
 import { McpAppsPanel } from "./McpAppsPanel";
 
+export { injectPreviewSandboxCsp };
+
+export type VibeSubTab = "preview" | "code" | "files" | "checkpoints";
+
 interface BrainDrawerProps {
   lang: Lang;
   open: boolean;
   activeTab: "brain" | "vibecoder" | "apps";
   onTabChange: (tab: "brain" | "vibecoder" | "apps") => void;
+  vibeSubTab: VibeSubTab;
+  onVibeSubTabChange: (tab: VibeSubTab) => void;
   onClose: () => void;
   steps: BrainStepStatus[];
   logs: BrainLogEntry[];
@@ -66,18 +76,6 @@ interface BrainDrawerProps {
     argumentsJson: string,
     confirmed: boolean
   ) => Promise<McpToolCallResult>;
-  toast: string | null;
-}
-
-const PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`;
-
-export function injectPreviewSandboxCsp(html: string): string {
-  // Strip HTML comments before locating <head> so `<!-- <head> -->` cannot neutralize CSP injection.
-  const withoutComments = html.replace(/<!--[\s\S]*?-->/g, "");
-  if (/<head[^>]*>/i.test(withoutComments)) {
-    return withoutComments.replace(/<head([^>]*)>/i, `<head$1>${PREVIEW_CSP_META}`);
-  }
-  return `<!doctype html><html><head>${PREVIEW_CSP_META}</head><body>${withoutComments}</body></html>`;
 }
 
 export function BrainDrawer({
@@ -85,6 +83,8 @@ export function BrainDrawer({
   open,
   activeTab,
   onTabChange,
+  vibeSubTab,
+  onVibeSubTabChange,
   onClose,
   steps,
   logs,
@@ -119,13 +119,9 @@ export function BrainDrawer({
   onConnectMcpServer,
   onDisconnectMcpServer,
   onCallMcpTool,
-  toast,
 }: BrainDrawerProps) {
   const t = UI_TEXT[lang];
   const isTr = lang === "tr";
-  const [vibeSubTab, setVibeSubTab] = useState<
-    "preview" | "code" | "files" | "checkpoints"
-  >("preview");
   const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
   const [targetFileInput, setTargetFileInput] = useState<string>("");
   const [lastArtifactId, setLastArtifactId] = useState<string | null>(null);
@@ -141,6 +137,8 @@ export function BrainDrawer({
   const [diffPreview, setDiffPreview] = useState<FileDiffPreview | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [diffLoading, setDiffLoading] = useState<boolean>(false);
+  const [applying, setApplying] = useState<boolean>(false);
+  const [undoingKey, setUndoingKey] = useState<string | null>(null);
 
   const activeArt = selectedArtifact ?? artifacts[0] ?? null;
   if ((activeArt?.id ?? null) !== lastArtifactId) {
@@ -232,11 +230,42 @@ export function BrainDrawer({
   );
   const livePreviewHtml = resolvePreviewHtml(activeArt, effectiveContent, isEdited);
 
+  // Scope checkpoints strictly to the active workspace for rollback safety & UI clarity.
+  const scopedCheckpoints = workspacePath
+    ? checkpoints.filter(
+        (c) => !c.workspacePath || c.workspacePath === workspacePath
+      )
+    : [];
+
   // Group checkpoints by batchId for 1-click full multi-file rollback.
   const batchIds = Array.from(
-    new Set(checkpoints.map((c) => c.batchId).filter((b): b is string => Boolean(b)))
+    new Set(
+      scopedCheckpoints
+        .map((c) => c.batchId)
+        .filter((b): b is string => Boolean(b))
+    )
   );
   const connectedMcpCount = mcpStatuses.filter((s) => s.status === "CONNECTED").length;
+
+  const runApply = async (fn: () => Promise<void>) => {
+    if (applying) return;
+    setApplying(true);
+    try {
+      await fn();
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const runUndo = async (key: string, fn: () => Promise<void>) => {
+    if (undoingKey) return;
+    setUndoingKey(key);
+    try {
+      await fn();
+    } finally {
+      setUndoingKey(null);
+    }
+  };
 
   return (
     <aside className="flex h-full w-full shrink-0 flex-col border-l border-subtle bg-surface md:w-[440px] xl:w-[490px]">
@@ -275,7 +304,7 @@ export function BrainDrawer({
                 : "text-ink-secondary hover:text-ink-primary"
             }`}
           >
-            {isTr ? "Apps & MCP" : "Apps & MCP"}
+            {isTr ? "Uygulamalar & MCP" : "Apps & MCP"}
             {connectedMcpCount > 0 ? ` (${connectedMcpCount})` : ""}
           </button>
         </div>
@@ -293,7 +322,11 @@ export function BrainDrawer({
       {pendingMcpApproval && (
         <div
           role="alertdialog"
-          aria-modal="true"
+          aria-label={
+            isTr
+              ? "Ajan MCP Aracı Onayı"
+              : "Agent MCP Tool Approval"
+          }
           className="shrink-0 space-y-2 border-b border-lane-plan/60 bg-lane-plan/15 p-3 text-[11.5px]"
         >
           <div className="font-semibold text-lane-plan">
@@ -476,7 +509,7 @@ export function BrainDrawer({
                 <button
                   key={sub}
                   type="button"
-                  onClick={() => setVibeSubTab(sub)}
+                  onClick={() => onVibeSubTabChange(sub)}
                   className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                     vibeSubTab === sub
                       ? "bg-elevated text-ink-primary"
@@ -484,19 +517,13 @@ export function BrainDrawer({
                   }`}
                 >
                   {t.vibeTabs[sub]}
-                  {sub === "checkpoints" && checkpoints.length > 0
-                    ? ` (${checkpoints.length})`
+                  {sub === "checkpoints" && scopedCheckpoints.length > 0
+                    ? ` (${scopedCheckpoints.length})`
                     : ""}
                 </button>
               )
             )}
           </div>
-
-          {toast && (
-            <div className="shrink-0 border-b border-lane-build/40 bg-lane-build/10 px-3.5 py-2 text-[12px] font-medium text-lane-build">
-              ✓ {toast}
-            </div>
-          )}
 
           {/* Live Preview Sub-tab */}
           {vibeSubTab === "preview" && (
@@ -562,25 +589,34 @@ export function BrainDrawer({
                       {batchableArtifacts.length > 1 && (
                         <button
                           type="button"
+                          disabled={applying}
                           onClick={() => {
                             if (!workspacePath) {
                               void onPickWorkspaceFolder();
                               return;
                             }
-                            void onApplyBatch(
-                              batchableArtifacts,
-                              `Batch (${batchableArtifacts.length} files)`
+                            void runApply(() =>
+                              onApplyBatch(
+                                batchableArtifacts,
+                                isTr
+                                  ? `Toplu (${batchableArtifacts.length} dosya)`
+                                  : `Batch (${batchableArtifacts.length} files)`
+                              )
                             );
                           }}
-                          className="shrink-0 rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/25"
+                          className="shrink-0 rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/25 disabled:opacity-40"
                         >
-                          {!workspacePath
+                          {applying
                             ? isTr
-                              ? "Klasör Seç (⌘O)"
-                              : "Select Folder (⌘O)"
-                            : isTr
-                              ? `Tümünü Uygula (${batchableArtifacts.length})`
-                              : `Apply All (${batchableArtifacts.length})`}
+                              ? "Uygulanıyor..."
+                              : "Applying..."
+                            : !workspacePath
+                              ? isTr
+                                ? "Klasör Seç (⌘O)"
+                                : "Select Folder (⌘O)"
+                              : isTr
+                                ? `Tümünü Uygula (${batchableArtifacts.length})`
+                                : `Apply All (${batchableArtifacts.length})`}
                         </button>
                       )}
                     </div>
@@ -627,7 +663,7 @@ export function BrainDrawer({
                               : "text-ink-muted hover:text-ink-primary"
                           }`}
                         >
-                          Raw
+                          {isTr ? "Ham" : "Raw"}
                         </button>
                       </div>
                     </div>
@@ -643,16 +679,23 @@ export function BrainDrawer({
                       {workspacePath ? (
                         <button
                           type="button"
+                          disabled={applying}
                           onClick={() =>
-                            void onApplyArtifact(
-                              resolvedPath,
-                              effectiveContent,
-                              `Vibecoder: ${activeArt.title}`
+                            void runApply(() =>
+                              onApplyArtifact(
+                                resolvedPath,
+                                effectiveContent,
+                                `Vibecoder: ${activeArt.title}`
+                              )
                             )
                           }
-                          className="shrink-0 rounded-md bg-lane-build px-3 py-1.5 text-[11.5px] font-semibold text-canvas hover:opacity-90"
+                          className="shrink-0 rounded-md bg-lane-build px-3 py-1.5 text-[11.5px] font-semibold text-canvas hover:opacity-90 disabled:opacity-40"
                         >
-                          {t.applyBtn}
+                          {applying
+                            ? isTr
+                              ? "Kaydediliyor..."
+                              : "Saving..."
+                            : t.applyBtn}
                         </button>
                       ) : (
                         <button
@@ -665,21 +708,25 @@ export function BrainDrawer({
                       )}
                     </div>
 
-                    {diffPreview && (
+                    {(diffLoading || diffPreview || isEdited) && (
                       <div className="flex items-center justify-between font-mono text-[10.5px]">
                         <span className="text-ink-muted">
                           {diffLoading
                             ? isTr
                               ? "Diff güncelleniyor..."
                               : "Updating diff..."
-                            : diffPreview.existedBefore
-                              ? isTr
-                                ? "Mevcut dosya güncellenecek"
-                                : "Updating existing file"
+                            : diffPreview
+                              ? diffPreview.existedBefore
+                                ? isTr
+                                  ? "Mevcut dosya güncellenecek"
+                                  : "Updating existing file"
+                                : isTr
+                                  ? "Yeni dosya oluşturulacak"
+                                  : "Creating new file"
                               : isTr
-                                ? "Yeni dosya oluşturulacak"
-                                : "Creating new file"}
-                          {!diffLoading && isEdited
+                                ? "Yerel taslak düzenlendi"
+                                : "Local draft edited"}
+                          {!diffLoading && isEdited && diffPreview
                             ? isTr
                               ? " · Düzenlendi"
                               : " · Edited"
@@ -701,15 +748,24 @@ export function BrainDrawer({
                               {isTr ? "Sıfırla" : "Reset"}
                             </button>
                           )}
-                          <span>
-                            <span className="text-lane-build">
-                              +{diffPreview.addedLines}
-                            </span>{" "}
-                            <span className="text-lane-err">
-                              -{diffPreview.removedLines}
+                          {diffPreview && (
+                            <span>
+                              <span className="text-lane-build">
+                                +{diffPreview.addedLines}
+                              </span>{" "}
+                              <span className="text-lane-err">
+                                -{diffPreview.removedLines}
+                              </span>
                             </span>
-                          </span>
+                          )}
                         </div>
+                      </div>
+                    )}
+                    {diffPreview?.truncated && (
+                      <div className="rounded-md border border-lane-plan/50 bg-lane-plan/10 px-2.5 py-1 text-[10.5px] text-lane-plan">
+                        {isTr
+                          ? "⚠ Büyük dosya nedeniyle diff çıktısı kırpıldı. Uygulamadan önce Düzenle / Ham görünümünü inceleyin."
+                          : "⚠ Diff preview was truncated for a large file. Review the full content in Edit / Raw before applying."}
                       </div>
                     )}
                     {diffError && (
@@ -729,26 +785,52 @@ export function BrainDrawer({
                       spellCheck={false}
                       className="min-h-0 flex-1 resize-none bg-input p-3.5 font-mono text-[12px] leading-relaxed text-ink-primary focus:outline-none"
                     />
-                  ) : codeViewMode === "diff" && diffPreview ? (
-                    <pre className="min-h-0 flex-1 overflow-auto bg-input p-3 font-mono text-[11.5px] leading-relaxed">
-                      {diffPreview.unifiedDiff.split("\n").map((line, i) => {
-                        const cls =
-                          line.startsWith("+++") || line.startsWith("---")
-                            ? "text-ink-muted font-semibold block px-1"
-                            : line.startsWith("+")
-                              ? "text-lane-build bg-lane-build/10 block px-1"
-                              : line.startsWith("-")
-                                ? "text-lane-err bg-lane-err/10 block px-1"
-                                : line.startsWith("@@")
-                                  ? "text-lane-think block px-1"
-                                  : "text-ink-secondary block px-1";
-                        return (
-                          <span key={i} className={cls}>
-                            {line}
-                          </span>
-                        );
-                      })}
-                    </pre>
+                  ) : codeViewMode === "diff" ? (
+                    diffPreview ? (
+                      diffPreview.unifiedDiff.trim() === "" ? (
+                        <div className="flex min-h-0 flex-1 items-center justify-center bg-input p-6 text-center font-mono text-[12px] text-ink-muted">
+                          {isTr
+                            ? "Değişiklik yok — içerik diskteki dosya ile aynı."
+                            : "No changes — content matches the file on disk."}
+                        </div>
+                      ) : (
+                        <pre className="min-h-0 flex-1 overflow-auto bg-input p-3 font-mono text-[11.5px] leading-relaxed">
+                          {diffPreview.unifiedDiff.split("\n").map((line, i) => {
+                            const cls =
+                              line.startsWith("+++ ") || line.startsWith("--- ")
+                                ? "text-ink-muted font-semibold block px-1"
+                                : line.startsWith("+")
+                                  ? "text-lane-build bg-lane-build/10 block px-1"
+                                  : line.startsWith("-")
+                                    ? "text-lane-err bg-lane-err/10 block px-1"
+                                    : line.startsWith("@@")
+                                      ? "text-lane-think block px-1"
+                                      : "text-ink-secondary block px-1";
+                            return (
+                              <span key={i} className={cls}>
+                                {line}
+                              </span>
+                            );
+                          })}
+                        </pre>
+                      )
+                    ) : diffLoading ? (
+                      <div className="flex min-h-0 flex-1 items-center justify-center bg-input p-6 text-center font-mono text-[12px] text-ink-muted">
+                        {isTr
+                          ? "Birleşik fark hesaplanıyor..."
+                          : "Computing unified diff..."}
+                      </div>
+                    ) : diffError ? (
+                      <div className="flex min-h-0 flex-1 items-center justify-center bg-input p-6 text-center text-[12px] text-lane-err">
+                        {diffError}
+                      </div>
+                    ) : (
+                      <div className="flex min-h-0 flex-1 items-center justify-center bg-input p-6 text-center text-[12.5px] text-ink-secondary">
+                        {isTr
+                          ? "Diskteki dosyaya göre farkı görmek için bir çalışma klasörü seçin (⌘O) veya Ham / Düzenle sekmesine geçin."
+                          : "Select a workspace folder (⌘O) to preview unified diff against disk, or switch to Edit / Raw."}
+                      </div>
+                    )
                   ) : (
                     <pre className="min-h-0 flex-1 overflow-auto bg-input p-3.5 font-mono text-[12px] leading-relaxed text-ink-primary">
                       <code>{effectiveContent}</code>
@@ -772,8 +854,14 @@ export function BrainDrawer({
                   value={workspaceDraft}
                   onChange={(e) => setWorkspaceDraft(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Enter") {
-                      void onApplyWorkspacePath(workspaceDraft);
+                      const trimmed = workspaceDraft.trim();
+                      if (!trimmed) {
+                        setWorkspaceDraft(workspacePath);
+                        return;
+                      }
+                      void onApplyWorkspacePath(trimmed);
                     }
                   }}
                   className="min-w-0 flex-1 rounded-md border border-subtle bg-input px-2 py-1.5 font-mono text-[11px] text-ink-primary focus:border-lane-plan focus:outline-none"
@@ -834,7 +922,6 @@ export function BrainDrawer({
               {confirmVerifyOpen && (
                 <div
                   role="alertdialog"
-                  aria-modal="true"
                   aria-label={
                     isTr
                       ? "Kod Çalıştırma Onayı"
@@ -938,7 +1025,7 @@ export function BrainDrawer({
                       : "Multi-File Batches (1-Click Full Rollback)"}
                   </div>
                   {batchIds.map((bid) => {
-                    const count = checkpoints.filter((c) => c.batchId === bid).length;
+                    const count = scopedCheckpoints.filter((c) => c.batchId === bid).length;
                     return (
                       <div
                         key={bid}
@@ -949,10 +1036,17 @@ export function BrainDrawer({
                         </span>
                         <button
                           type="button"
-                          onClick={() => void onUndoBatch(bid)}
-                          className="rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2 py-0.5 text-[10.5px] font-semibold text-lane-plan hover:bg-lane-plan/25"
+                          disabled={undoingKey !== null}
+                          onClick={() =>
+                            void runUndo(`batch:${bid}`, () => onUndoBatch(bid))
+                          }
+                          className="rounded-md border border-lane-plan/70 bg-lane-plan/15 px-2 py-0.5 text-[10.5px] font-semibold text-lane-plan hover:bg-lane-plan/25 disabled:opacity-40"
                         >
-                          {isTr ? "Grubu Geri Al" : "Rollback Batch"}
+                          {undoingKey === `batch:${bid}`
+                            ? "..."
+                            : isTr
+                              ? "Grubu Geri Al"
+                              : "Rollback Batch"}
                         </button>
                       </div>
                     );
@@ -960,12 +1054,12 @@ export function BrainDrawer({
                 </div>
               )}
 
-              {checkpoints.length === 0 ? (
+              {scopedCheckpoints.length === 0 ? (
                 <div className="rounded-xl border border-subtle bg-canvas p-5 text-center text-[12.5px] leading-relaxed text-ink-secondary">
                   {t.noCheckpoints}
                 </div>
               ) : (
-                checkpoints.map((cp) => (
+                scopedCheckpoints.map((cp) => (
                   <div
                     key={cp.id}
                     className="flex items-center justify-between gap-2 rounded-xl border border-subtle bg-canvas p-3"
@@ -990,23 +1084,37 @@ export function BrainDrawer({
                     {cp.batchId ? (
                       <button
                         type="button"
-                        onClick={() => void onUndoBatch(cp.batchId!)}
-                        className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[10.5px] font-semibold text-lane-plan hover:bg-lane-plan/20"
+                        disabled={undoingKey !== null}
+                        onClick={() =>
+                          void runUndo(`batch:${cp.batchId!}`, () =>
+                            onUndoBatch(cp.batchId!)
+                          )
+                        }
+                        className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[10.5px] font-semibold text-lane-plan hover:bg-lane-plan/20 disabled:opacity-40"
                         title={
                           isTr
                             ? "Grup bütünlüğü için toplu geri alma kullanılır"
                             : "Grouped checkpoint — rolls back the full batch atomically"
                         }
                       >
-                        {isTr ? "Grubu Al" : "Undo Batch"}
+                        {undoingKey === `batch:${cp.batchId}`
+                          ? "..."
+                          : isTr
+                            ? "Grubu Al"
+                            : "Undo Batch"}
                       </button>
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void onUndoCheckpoint(cp.id)}
-                        className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/20"
+                        disabled={undoingKey !== null}
+                        onClick={() =>
+                          void runUndo(`cp:${cp.id}`, () =>
+                            onUndoCheckpoint(cp.id)
+                          )
+                        }
+                        className="shrink-0 rounded-md border border-lane-plan/60 bg-lane-plan/10 px-2.5 py-1 text-[11px] font-semibold text-lane-plan hover:bg-lane-plan/20 disabled:opacity-40"
                       >
-                        {t.undoBtn}
+                        {undoingKey === `cp:${cp.id}` ? "..." : t.undoBtn}
                       </button>
                     )}
                   </div>
